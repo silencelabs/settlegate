@@ -1,0 +1,421 @@
+import { createHash } from 'node:crypto';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { verifyTypedData, type Address, type Hex } from 'viem';
+import {
+  ExecutionEngine,
+  type ExecutionHandlers,
+} from '../core/engine.js';
+import {
+  computePayloadHash,
+  type SettleGateStore,
+} from '../core/store.js';
+
+export type SignatureMode = 'eip3009' | 'mock';
+
+export interface X402AcceptOption {
+  scheme: 'exact' | string;
+  network: string;
+  maxAmountUsd: number;
+  payTo: Address;
+  asset: Address;
+  quoteIssuedAtMs: number;
+  expiresAtMs?: number;
+  eip712Domain?: {
+    name: string;
+    version: string;
+    chainId: number;
+    verifyingContract: Address;
+  };
+}
+
+export interface X402PaymentPayload {
+  acceptedIndex?: number;
+  nonce: string;
+  signature: string;
+  from?: Address;
+  to?: Address;
+  value?: string;
+  validAfter?: number;
+  validBefore?: number;
+  delegationExpiresAtMs?: number;
+  body?: unknown;
+}
+
+export interface X402PolicyConfig {
+  max_payment_per_call_usd: number;
+  rolling_60m_spend_cap_usd: number;
+  quote_max_age_seconds: number;
+  require_signature_binding: boolean;
+  signature_mode: SignatureMode;
+}
+
+export interface X402AdapterOptions {
+  store: SettleGateStore;
+  engine: ExecutionEngine;
+  policy: X402PolicyConfig;
+  upstreamUrl: string;
+  handlersBuilder: (ctx: {
+    opId: string;
+    method: string;
+    url: string;
+    selectedAccept: X402AcceptOption;
+    payment: X402PaymentPayload;
+  }) => ExecutionHandlers;
+}
+
+const EIP3009_TYPES = {
+  TransferWithAuthorization: [
+    { name: 'from', type: 'address' },
+    { name: 'to', type: 'address' },
+    { name: 'value', type: 'uint256' },
+    { name: 'validAfter', type: 'uint256' },
+    { name: 'validBefore', type: 'uint256' },
+    { name: 'nonce', type: 'bytes32' },
+  ],
+} as const;
+
+export function deriveX402OpId(params: {
+  headers: Record<string, string | string[] | undefined>;
+  method: string;
+  url: string;
+  body: unknown;
+  nonce?: string;
+}): string {
+  const headerVal =
+    params.headers['x-idempotency-key'] ?? params.headers['idempotency-key'];
+  const explicit = Array.isArray(headerVal) ? headerVal[0] : headerVal;
+  if (explicit && explicit.trim().length > 0) {
+    return explicit.trim();
+  }
+  if (params.nonce && params.nonce.trim().length > 0) {
+    return `x402-nonce:${params.nonce.trim()}`;
+  }
+  const canonicalBody = computePayloadHash(params.body ?? {});
+  return createHash('sha256')
+    .update(`${params.method.toUpperCase()}:${params.url}:${canonicalBody}`, 'utf8')
+    .digest('hex');
+}
+
+export function selectAcceptOption(
+  accepts: X402AcceptOption[],
+  preferredIndex?: number,
+): X402AcceptOption | undefined {
+  if (!Array.isArray(accepts) || accepts.length === 0) {
+    return undefined;
+  }
+  if (
+    preferredIndex !== undefined &&
+    preferredIndex >= 0 &&
+    preferredIndex < accepts.length
+  ) {
+    return accepts[preferredIndex];
+  }
+  return [...accepts].sort((a, b) => a.maxAmountUsd - b.maxAmountUsd)[0];
+}
+
+export async function verifyX402Signature(params: {
+  mode: SignatureMode;
+  accept: X402AcceptOption;
+  payment: X402PaymentPayload;
+  expectedBindingDigest: string;
+  seenNonces: Set<string>;
+  seenBindings: Map<string, string>;
+}): Promise<{ ok: boolean; reason?: string }> {
+  const nonceKey = `${params.accept.network}:${params.payment.nonce}`;
+  if (params.seenNonces.has(nonceKey)) {
+    return { ok: false, reason: 'Signature nonce replay detected' };
+  }
+
+  const priorBinding = params.seenBindings.get(nonceKey);
+  if (priorBinding && priorBinding !== params.expectedBindingDigest) {
+    return { ok: false, reason: 'Signature payload binding mismatch' };
+  }
+
+  if (!params.payment.signature || params.payment.signature.trim().length === 0) {
+    return { ok: false, reason: 'Missing payment signature' };
+  }
+
+  if (params.mode === 'mock') {
+    if (!params.payment.signature.startsWith('mock:')) {
+      return { ok: false, reason: 'Invalid mock signature format' };
+    }
+    const expected = `mock:${params.expectedBindingDigest.slice(0, 16)}`;
+    if (params.payment.signature !== expected) {
+      return { ok: false, reason: 'Mock signature binding mismatch' };
+    }
+  } else {
+    if (!params.payment.from || !params.payment.to || !params.payment.value) {
+      return { ok: false, reason: 'Missing EIP-3009 authorization fields' };
+    }
+    if (!params.accept.eip712Domain) {
+      return { ok: false, reason: 'Missing EIP-712 domain for EIP-3009 verification' };
+    }
+    const valid = await verifyTypedData({
+      address: params.payment.from,
+      domain: params.accept.eip712Domain,
+      types: EIP3009_TYPES,
+      primaryType: 'TransferWithAuthorization',
+      message: {
+        from: params.payment.from,
+        to: params.payment.to,
+        value: BigInt(params.payment.value),
+        validAfter: BigInt(params.payment.validAfter ?? 0),
+        validBefore: BigInt(params.payment.validBefore ?? Math.floor(Date.now() / 1000) + 300),
+        nonce: params.payment.nonce as Hex,
+      },
+      signature: params.payment.signature as Hex,
+    });
+    if (!valid) {
+      return { ok: false, reason: 'EIP-3009 signature verification failed' };
+    }
+  }
+
+  params.seenNonces.add(nonceKey);
+  params.seenBindings.set(nonceKey, params.expectedBindingDigest);
+  return { ok: true };
+}
+
+export class X402ProxyAdapter {
+  private readonly options: X402AdapterOptions;
+  private readonly seenNonces = new Set<string>();
+  private readonly seenBindings = new Map<string, string>();
+  private server: Server | null = null;
+
+  constructor(options: X402AdapterOptions) {
+    this.options = options;
+  }
+
+  public async handleRequest(params: {
+    method: string;
+    url: string;
+    headers: Record<string, string | string[] | undefined>;
+    accepts: X402AcceptOption[];
+    payment?: X402PaymentPayload;
+    body?: unknown;
+    now?: number;
+  }): Promise<{
+    status: number;
+    headers: Record<string, string>;
+    body: unknown;
+  }> {
+    const now = params.now ?? Date.now();
+    const opId = deriveX402OpId({
+      headers: params.headers,
+      method: params.method,
+      url: params.url,
+      body: params.body,
+      nonce: params.payment?.nonce,
+    });
+
+    const selected = selectAcceptOption(params.accepts, params.payment?.acceptedIndex);
+    const amountUsd = selected?.maxAmountUsd ?? 0;
+
+    const canonicalPayload = {
+      method: params.method.toUpperCase(),
+      url: params.url,
+      body: params.body ?? null,
+      amountUsd,
+      network: selected?.network ?? null,
+      payTo: selected?.payTo ?? null,
+    };
+
+    const response = await this.options.engine.execute(
+      {
+        opId,
+        protocol: 'x402',
+        payload: canonicalPayload,
+        amountUsd,
+        now,
+      },
+      {
+        validatePolicy: async () => {
+          if (!selected) {
+            return {
+              allowed: false,
+              reason: 'No x402 payment accepts options provided',
+              reason_code: 'POLICY_REJECTED',
+            };
+          }
+
+          if (
+            params.payment?.delegationExpiresAtMs !== undefined &&
+            params.payment.delegationExpiresAtMs <= now
+          ) {
+            return {
+              allowed: false,
+              reason: 'Delegation authorization expired',
+              reason_code: 'POLICY_REJECTED',
+            };
+          }
+
+          if (selected.expiresAtMs !== undefined && selected.expiresAtMs <= now) {
+            return {
+              allowed: false,
+              reason: 'Payment quote expired',
+              reason_code: 'POLICY_REJECTED',
+            };
+          }
+
+          const quoteAgeSec = (now - selected.quoteIssuedAtMs) / 1000;
+          if (quoteAgeSec > this.options.policy.quote_max_age_seconds) {
+            return {
+              allowed: false,
+              reason: 'Stale x402 quote rejected',
+              reason_code: 'POLICY_REJECTED',
+            };
+          }
+
+          if (selected.maxAmountUsd > this.options.policy.max_payment_per_call_usd) {
+            return {
+              allowed: false,
+              reason: 'Payment exceeds per-call cap',
+              reason_code: 'POLICY_REJECTED',
+            };
+          }
+
+          const cutoff60m = now - 60 * 60 * 1000;
+          const spent60m = this.options.store.sumSettledSpendSince(cutoff60m);
+          if (spent60m + selected.maxAmountUsd > this.options.policy.rolling_60m_spend_cap_usd) {
+            return {
+              allowed: false,
+              reason: 'Rolling 60-minute spend cap exceeded',
+              reason_code: 'POLICY_REJECTED',
+            };
+          }
+
+          if (this.options.policy.require_signature_binding) {
+            if (!params.payment) {
+              return {
+                allowed: false,
+                reason: 'Missing x402 payment payload',
+                reason_code: 'POLICY_REJECTED',
+              };
+            }
+            const bindingDigest = computePayloadHash({
+              opId,
+              method: params.method.toUpperCase(),
+              url: params.url,
+              body: params.body ?? null,
+              amountUsd: selected.maxAmountUsd,
+            });
+            const sigCheck = await verifyX402Signature({
+              mode: this.options.policy.signature_mode,
+              accept: selected,
+              payment: params.payment,
+              expectedBindingDigest: bindingDigest,
+              seenNonces: this.seenNonces,
+              seenBindings: this.seenBindings,
+            });
+            if (!sigCheck.ok) {
+              return {
+                allowed: false,
+                reason: sigCheck.reason ?? 'Signature verification failed',
+                reason_code: 'POLICY_REJECTED',
+              };
+            }
+          }
+
+          return { allowed: true };
+        },
+        ...this.options.handlersBuilder({
+          opId,
+          method: params.method,
+          url: params.url,
+          selectedAccept: selected ?? {
+            scheme: 'exact',
+            network: 'base-sepolia',
+            maxAmountUsd: 0,
+            payTo: '0x0000000000000000000000000000000000000000',
+            asset: '0x0000000000000000000000000000000000000000',
+            quoteIssuedAtMs: now,
+          },
+          payment: params.payment ?? {
+            nonce: '0x00',
+            signature: '',
+          },
+        }),
+      },
+    );
+
+    const rec = response.record;
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-SettleGate-Op-Id': opId,
+      'X-SettleGate-Valid-Request': rec.valid_request,
+      'X-SettleGate-Observed-Effect': rec.observed_effect,
+      'X-SettleGate-Usable-Result': rec.usable_result,
+      'X-SettleGate-Effect-Attempts': String(rec.effect_attempts),
+      'X-SettleGate-Recovery-Attempts': String(rec.result_recovery_attempts),
+    };
+
+    if (response.kind === 'CONFLICT_409') {
+      return {
+        status: 409,
+        headers,
+        body: { error: 'CONFLICT', op_id: opId, message: response.message },
+      };
+    }
+
+    if (response.kind === 'REJECTED_PRECHECK') {
+      return {
+        status: 402,
+        headers,
+        body: { error: 'PAYMENT_REJECTED', op_id: opId, reason: response.reason },
+      };
+    }
+
+    return {
+      status: response.http_status,
+      headers,
+      body: {
+        op_id: opId,
+        kind: response.kind,
+        replayed: response.replayed,
+        receipt: response.receipt,
+        result: response.result,
+      },
+    };
+  }
+
+  public listen(port: number, host = '127.0.0.1'): Promise<number> {
+    return new Promise((resolve, reject) => {
+      this.server = createServer((req: IncomingMessage, res: ServerResponse) => {
+        const chunks: Buffer[] = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', async () => {
+          try {
+            const raw = Buffer.concat(chunks).toString('utf8');
+            const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+            const out = await this.handleRequest({
+              method: req.method ?? 'POST',
+              url: req.url ?? '/',
+              headers: req.headers,
+              accepts: (parsed.accepts as X402AcceptOption[]) ?? [],
+              payment: parsed.payment as X402PaymentPayload | undefined,
+              body: parsed.body ?? parsed,
+            });
+            res.writeHead(out.status, out.headers);
+            res.end(JSON.stringify(out.body));
+          } catch (err) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: (err as Error).message }));
+          }
+        });
+      });
+
+      this.server.on('error', reject);
+      this.server.listen(port, host, () => {
+        const addr = this.server?.address();
+        const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+        resolve(actualPort);
+      });
+    });
+  }
+
+  public close(): Promise<void> {
+    return new Promise((resolve) => {
+      if (!this.server) return resolve();
+      this.server.close(() => resolve());
+    });
+  }
+}

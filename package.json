@@ -8,21 +8,21 @@
     "settlegate": "./dist/src/cli.js"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.5.0"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit",
     "test": "node --test dist/tests/*.test.js",
-    "start": "node dist/src/cli.js start"
+    "start": "node dist/src/cli.js start",
+    "demo:x402": "node dist/examples/x402-recovery/demo.js",
+    "demo:mcp": "node dist/examples/mcp-recovery/demo.js"
   },
   "dependencies": {
-    "better-sqlite3": "^11.7.0",
     "viem": "^2.21.0",
     "yaml": "^2.6.0"
   },
   "devDependencies": {
-    "@types/better-sqlite3": "^7.6.11",
     "@types/node": "^22.0.0",
     "typescript": "^5.7.0"
   }

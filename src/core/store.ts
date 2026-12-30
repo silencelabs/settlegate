@@ -1,13 +1,9 @@
 import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import Database from 'better-sqlite3';
+import { DatabaseSync } from 'node:sqlite';
 
 export type BoundaryState = 'PASS' | 'FAIL' | 'INDETERMINATE' | 'NOT_APPLICABLE';
-
-export function formatBoundaryForCli(state: BoundaryState): string {
-  return state === 'NOT_APPLICABLE' ? 'N/A' : state;
-}
 
 export type ExecutionStatus =
   | 'IN_FLIGHT'
@@ -63,6 +59,10 @@ export type ClaimOutcome =
   | { kind: 'INDETERMINATE'; record: ExecutionRecord; reason_code: ReasonCode }
   | { kind: 'CONFLICT'; existing: ExecutionRecord; incoming_hash: string };
 
+export function formatBoundaryForCli(state: BoundaryState): string {
+  return state === 'NOT_APPLICABLE' ? 'N/A' : state;
+}
+
 export function canonicalizeJson(value: unknown): string {
   if (value === null || typeof value !== 'object') {
     return JSON.stringify(value);
@@ -84,7 +84,7 @@ export function computePayloadHash(payload: unknown): string {
 }
 
 export class SettleGateStore {
-  public readonly db: Database.Database;
+  public readonly db: DatabaseSync;
   private readonly leaseTtlMs: number;
 
   constructor(dbPath: string, leaseTtlMs = 30_000) {
@@ -92,10 +92,10 @@ export class SettleGateStore {
     if (dbPath !== ':memory:') {
       mkdirSync(dirname(dbPath), { recursive: true });
     }
-    this.db = new Database(dbPath);
-    this.db.pragma('journal_mode = WAL');
-    this.db.pragma('synchronous = NORMAL');
-    this.db.pragma('busy_timeout = 5000');
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA synchronous = NORMAL;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
     this.migrate();
   }
 
@@ -165,6 +165,22 @@ export class SettleGateStore {
       );
   }
 
+  private runImmediate<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT;');
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // ignore rollback failure if already aborted
+      }
+      throw err;
+    }
+  }
+
   public claimOrInspect(params: {
     opId: string;
     protocol: 'x402' | 'mcp' | 'core';
@@ -177,10 +193,10 @@ export class SettleGateStore {
     const amountUsd = params.amountUsd ?? 0;
     const leaseExpiresAt = now + this.leaseTtlMs;
 
-    const txn = this.db.transaction((): ClaimOutcome => {
+    return this.runImmediate((): ClaimOutcome => {
       const existing = this.db
         .prepare(`SELECT * FROM execution_records WHERE op_id = ?`)
-        .get(params.opId) as ExecutionRecord | undefined;
+        .get(params.opId) as unknown as ExecutionRecord | undefined;
 
       if (!existing) {
         this.db
@@ -306,20 +322,18 @@ export class SettleGateStore {
       );
       return { kind: 'REPLAY', record: existing };
     });
-
-    return txn.immediate();
   }
 
   public getRecord(opId: string): ExecutionRecord | undefined {
     return this.db
       .prepare(`SELECT * FROM execution_records WHERE op_id = ?`)
-      .get(opId) as ExecutionRecord | undefined;
+      .get(opId) as unknown as ExecutionRecord | undefined;
   }
 
   public getAuditEvents(opId: string): AuditEvent[] {
     return this.db
       .prepare(`SELECT * FROM audit_events WHERE op_id = ? ORDER BY id ASC`)
-      .all(opId) as AuditEvent[];
+      .all(opId) as unknown as AuditEvent[];
   }
 
   public sumSettledSpendSince(cutoffMs: number): number {
@@ -331,8 +345,8 @@ export class SettleGateStore {
            AND effect_attempts <= 1
            AND updated_at >= ?`,
       )
-      .get(cutoffMs) as { total: number };
-    return Number(row.total) || 0;
+      .get(cutoffMs) as { total: number } | undefined;
+    return Number(row?.total) || 0;
   }
 
   public close(): void {
