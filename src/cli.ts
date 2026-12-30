@@ -53,10 +53,40 @@ function inspectOp(store: SettleGateStore, opId: string): void {
   }
 }
 
+function parseArgs(argv: string[]): { subcommand?: string; arg?: string; dbPath?: string } {
+  const rest = argv.slice(2);
+  let dbPath: string | undefined;
+  const positional: string[] = [];
+
+  for (let i = 0; i < rest.length; i++) {
+    if (rest[i] === '--db') {
+      const value = rest[i + 1];
+
+      if (!value || value.startsWith('--')) {
+        throw new Error('--db requires a database path');
+      }
+
+      dbPath = value;
+      i += 1;
+    } else {
+      positional.push(rest[i]);
+    }
+  }
+
+  return {
+    subcommand: positional[0],
+    arg: positional[1],
+    dbPath,
+  };
+}
+
 async function main(): Promise<void> {
-  const [, , subcommand, arg] = process.argv;
+  const { subcommand, arg, dbPath } = parseArgs(process.argv);
   const config = loadConfig();
-  const store = new SettleGateStore(config.storage.sqlite_path, config.storage.lease_ttl_ms);
+  const store = new SettleGateStore(
+    dbPath ?? config.storage.sqlite_path,
+    config.storage.lease_ttl_ms,
+  );
   const engine = new ExecutionEngine(store, {
     reconciliation: config.reconciliation,
   });
