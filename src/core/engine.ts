@@ -83,6 +83,8 @@ export interface ExecutionHandlers {
   }) => Promise<EffectOutcome>;
 
   verifyEffect?: VerifyEffectFn;
+  evidenceBinding?: unknown;
+  authorizationKey?: string;
 
   verifyResult?: (input: {
     opId: string;
@@ -202,6 +204,7 @@ export class ExecutionEngine {
         ? patch.lease_expires_at
         : current.lease_expires_at;
 
+    return this.store.runImmediate(() => {
     this.store.db
       .prepare(
         `UPDATE execution_records
@@ -237,6 +240,7 @@ export class ExecutionEngine {
         opId,
       );
 
+    this.store.recordObservedEvidence(opId, { receipt: safeJsonParse(nextReceipt), observed_effect: patch.observed_effect, mutation_occurred: nextMutation, observed_spend_usd: nextSpend, reason_code: patch.reason_code }, now);
     this.store.appendAudit(
       opId,
       'STATE_UPDATED',
@@ -256,6 +260,7 @@ export class ExecutionEngine {
     );
 
     return this.store.getRecord(opId)!;
+    });
   }
 
   public async execute(
@@ -338,9 +343,15 @@ export class ExecutionEngine {
       }
     }
 
-    const reservation = this.store.reserveEffectAttempt({ opId: req.opId, now });
+    const reservation = this.store.reserveEffectAttempt({ opId: req.opId, now: req.now ?? Date.now(), evidenceBinding: handlers.evidenceBinding, authorizationKey: handlers.authorizationKey });
+    if (reservation.authorizationConflict) {
+      const rejected = this.persistRecordState(req.opId, {
+        status: 'FAILED_PRECHECK', valid_request: 'FAIL', observed_effect: 'NOT_APPLICABLE', usable_result: 'NOT_APPLICABLE', reason_code: 'POLICY_REJECTED', mutation_occurred: false, observed_spend_usd: 0, lease_expires_at: null,
+      }, now);
+      return { kind: 'REJECTED_PRECHECK', http_status: 422, op_id: req.opId, reason: 'Authorization already reserved by another operation', record: rejected };
+    }
     if (!reservation.reserved) {
-      return this.handleReplayOrRecovery(reservation.record, handlers, now);
+      return { kind: 'INDETERMINATE', http_status: 202, op_id: req.opId, replayed: true, record: reservation.record, receipt: null, result: null };
     }
 
     const reservedAttempts = reservation.record.effect_attempts;
@@ -383,23 +394,23 @@ export class ExecutionEngine {
     const stagedRecord = this.persistRecordState(
       req.opId,
       {
-        status: observedEffect === 'INDETERMINATE' ? 'INDETERMINATE' : 'COMPLETED',
+        status: handlers.verifyEffect ? 'IN_FLIGHT' : observedEffect === 'INDETERMINATE' ? 'INDETERMINATE' : 'COMPLETED',
         valid_request: 'PASS',
-        observed_effect: observedEffect,
+        observed_effect: handlers.verifyEffect ? 'INDETERMINATE' : observedEffect,
         usable_result: 'NOT_APPLICABLE',
-        mutation_occurred: mutationOccurred,
-        observed_spend_usd: observedSpendUsd,
+        mutation_occurred: handlers.verifyEffect ? null : mutationOccurred,
+        observed_spend_usd: handlers.verifyEffect ? null : observedSpendUsd,
         effect_attempts: reservedAttempts,
         reason_code: reasonCode,
         receipt_json: receiptJson,
         result_json: resultJson,
-        lease_expires_at: null,
+        lease_expires_at: handlers.verifyEffect ? reservation.record.lease_expires_at : null,
       },
       now,
     );
 
     if (handlers.verifyEffect) {
-      const verified = await handlers.verifyEffect({
+      const verified = await this.safeVerifyEffect(handlers.verifyEffect, {
         opId: req.opId,
         protocol: req.protocol,
         record: stagedRecord,
@@ -464,7 +475,7 @@ export class ExecutionEngine {
     }
 
     if (observedEffect === 'FAIL') {
-      const failed = this.persistRecordState(
+      let failed = this.persistRecordState(
         req.opId,
         {
           status: 'COMPLETED',
@@ -481,6 +492,7 @@ export class ExecutionEngine {
         },
         now,
       );
+      failed = await this.checkResultOnly(failed, handlers, now);
       return {
         kind: 'EXECUTED',
         http_status: 200,
@@ -502,7 +514,7 @@ export class ExecutionEngine {
         mutation_occurred: mutationOccurred ?? true,
         observed_spend_usd: observedSpendUsd,
         effect_attempts: reservedAttempts,
-        reason_code: null,
+        reason_code: reasonCode,
         receipt_json: receiptJson,
         result_json: resultJson,
         lease_expires_at: null,
@@ -511,6 +523,11 @@ export class ExecutionEngine {
     );
 
     return this.verifyAndOptionallyRecover(settled, handlers, false, now);
+  }
+
+  private async safeVerifyEffect(fn: VerifyEffectFn, ctx: EffectVerificationContext): Promise<EffectVerificationOutcome> {
+    try { return await fn(ctx); }
+    catch { return { observed_effect: 'INDETERMINATE', mutation_occurred: null, observed_spend_usd: null, reason_code: 'EFFECT_VERIFIER_ERROR' }; }
   }
 
   private async handleIndeterminateQuarantine(
@@ -552,7 +569,7 @@ export class ExecutionEngine {
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       if (hasVerifier && handlers.verifyEffect) {
-        const verified = await handlers.verifyEffect({
+        const verified = await this.safeVerifyEffect(handlers.verifyEffect, {
           opId: record.op_id,
           protocol: record.protocol,
           record: current,
@@ -585,7 +602,7 @@ export class ExecutionEngine {
               usable_result: 'NOT_APPLICABLE',
               mutation_occurred: verified.mutation_occurred,
               observed_spend_usd: nextSpend,
-              reason_code: null,
+              reason_code: verified.reason_code ?? null,
               receipt_json: nextReceiptJson,
               result_json: nextResultJson,
               lease_expires_at: null,
@@ -596,7 +613,7 @@ export class ExecutionEngine {
         }
 
         if (verified.observed_effect === 'FAIL') {
-          const failed = this.persistRecordState(
+          let failed = this.persistRecordState(
             record.op_id,
             {
               status: 'COMPLETED',
@@ -612,6 +629,7 @@ export class ExecutionEngine {
             },
             now,
           );
+          failed = await this.checkResultOnly(failed, handlers, now);
           return {
             kind: 'RECONCILED',
             http_status: 200,
@@ -679,7 +697,7 @@ export class ExecutionEngine {
         }
 
         if (lookup.resolved && lookup.observed_effect === 'FAIL') {
-          const failed = this.persistRecordState(
+          let failed = this.persistRecordState(
             record.op_id,
             {
               status: 'COMPLETED',
@@ -700,6 +718,7 @@ export class ExecutionEngine {
             },
             now,
           );
+          failed = await this.checkResultOnly(failed, handlers, now);
           return {
             kind: 'RECONCILED',
             http_status: 200,
@@ -741,6 +760,7 @@ export class ExecutionEngine {
       }
     }
 
+    current = await this.checkResultOnly(current, handlers, now);
     return {
       kind: 'INDETERMINATE',
       http_status: 202,
@@ -750,6 +770,14 @@ export class ExecutionEngine {
       receipt: safeJsonParse(current.receipt_json),
       result: safeJsonParse(current.result_json),
     };
+  }
+
+  private async checkResultOnly(record: ExecutionRecord, handlers: ExecutionHandlers, now: number): Promise<ExecutionRecord> {
+    if (!handlers.verifyResult) return record;
+    try {
+      const check = await handlers.verifyResult({ opId: record.op_id, result: safeJsonParse(record.result_json), receipt: safeJsonParse(record.receipt_json) });
+      return this.persistRecordState(record.op_id, { ...record, usable_result: check.usable_result }, now);
+    } catch { return record; }
   }
 
   private async handleReplayOrRecovery(

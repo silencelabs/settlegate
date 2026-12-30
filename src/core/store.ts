@@ -168,6 +168,17 @@ export class SettleGateStore {
       CREATE INDEX IF NOT EXISTS idx_execution_created_at
         ON execution_records (created_at);
 
+      CREATE TABLE IF NOT EXISTS evidence_bindings (
+        op_id TEXT PRIMARY KEY REFERENCES execution_records(op_id),
+        binding_json TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS authorization_reservations (
+        authorization_key TEXT PRIMARY KEY,
+        op_id TEXT NOT NULL REFERENCES execution_records(op_id),
+        created_at INTEGER NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS audit_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         op_id TEXT NOT NULL,
@@ -183,8 +194,14 @@ export class SettleGateStore {
         ON audit_events (op_id, id);
     `);
 
-    this.ensureColumn('execution_records', 'mutation_occurred', 'INTEGER');
-    this.ensureColumn('execution_records', 'observed_spend_usd', 'REAL');
+    this.ensureColumn('evidence_bindings', 'protocol', 'protocol TEXT');
+    this.ensureColumn('evidence_bindings', 'payload_hash', 'payload_hash TEXT');
+    this.ensureColumn('evidence_bindings', 'created_at', 'created_at INTEGER');
+    this.ensureColumn('evidence_bindings', 'updated_at', 'updated_at INTEGER');
+    this.ensureColumn('evidence_bindings', 'observed_evidence_json', 'observed_evidence_json TEXT');
+    this.db.exec(`UPDATE evidence_bindings SET protocol = (SELECT protocol FROM execution_records WHERE execution_records.op_id = evidence_bindings.op_id), payload_hash = (SELECT payload_hash FROM execution_records WHERE execution_records.op_id = evidence_bindings.op_id) WHERE protocol IS NULL`);
+    this.ensureColumn('execution_records', 'mutation_occurred', 'mutation_occurred INTEGER');
+    this.ensureColumn('execution_records', 'observed_spend_usd', 'observed_spend_usd REAL');
   }
 
   public appendAudit(
@@ -375,11 +392,26 @@ export class SettleGateStore {
     });
   }
 
+  public getEvidenceBinding(opId: string): unknown {
+    const row = this.db.prepare('SELECT binding_json FROM evidence_bindings WHERE op_id = ?').get(opId) as { binding_json: string } | undefined;
+    return row ? JSON.parse(row.binding_json) : undefined;
+  }
+
+  public recordObservedEvidence(opId: string, evidence: unknown, now: number): void {
+    this.db.prepare('UPDATE evidence_bindings SET observed_evidence_json = ?, updated_at = ? WHERE op_id = ?').run(canonicalizeJson(evidence), now, opId);
+  }
+
+  public getEvidenceMetadata(opId: string): unknown {
+    return this.db.prepare('SELECT * FROM evidence_bindings WHERE op_id = ?').get(opId);
+  }
+
   public reserveEffectAttempt(params: {
     opId: string;
     now?: number;
     leaseTtlMs?: number;
-  }): { reserved: boolean; record: ExecutionRecord } {
+    evidenceBinding?: unknown;
+    authorizationKey?: string;
+  }): { reserved: boolean; record: ExecutionRecord; authorizationConflict?: boolean } {
     const now = params.now ?? Date.now();
     const leaseExpiresAt = now + (params.leaseTtlMs ?? this.leaseTtlMs);
 
@@ -388,10 +420,26 @@ export class SettleGateStore {
       if (!current) {
         throw new Error(`Missing execution_records row for op_id=${params.opId}`);
       }
-      if (current.effect_attempts >= 1 || current.observed_effect === 'PASS') {
+      if (current.status !== 'IN_FLIGHT' || current.effect_attempts >= 1 || current.observed_effect === 'PASS' || current.lease_expires_at === null || current.lease_expires_at < now) {
         return { reserved: false, record: current };
       }
 
+      if (params.authorizationKey) {
+        const owner = this.db.prepare('SELECT op_id FROM authorization_reservations WHERE authorization_key = ?').get(params.authorizationKey) as { op_id: string } | undefined;
+        if (owner && owner.op_id !== params.opId) {
+          this.appendAudit(params.opId, 'AUTHORIZATION_REPLAY_REJECTED', current.status, current.status, 'POLICY_REJECTED', null, now);
+          return { reserved: false, record: current, authorizationConflict: true };
+        }
+        this.db.prepare('INSERT OR IGNORE INTO authorization_reservations VALUES (?, ?, ?)').run(params.authorizationKey, params.opId, now);
+      }
+      if (params.evidenceBinding !== undefined) {
+        const json = canonicalizeJson(params.evidenceBinding);
+        const existing = this.getEvidenceBinding(params.opId);
+        if (existing !== undefined && canonicalizeJson(existing) !== json) {
+          throw new Error('Immutable evidence binding conflict');
+        }
+        this.db.prepare('INSERT OR IGNORE INTO evidence_bindings (op_id, binding_json, protocol, payload_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)').run(params.opId, json, current.protocol, current.payload_hash, now, now);
+      }
       const nextAttempts = current.effect_attempts + 1;
       this.db
         .prepare(

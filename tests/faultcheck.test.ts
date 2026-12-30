@@ -9,6 +9,7 @@ import { LookupVerifier } from '../src/verifiers/lookup-verifier.js';
 
 import {
   X402ProxyAdapter,
+  verifyX402Signature,
   type X402AcceptOption,
   type X402PolicyConfig,
 } from '../src/adapters/x402.js';
@@ -464,4 +465,15 @@ test('MCP adapter strips _idempotency_key and blocks duplicate retries', async (
   assert.equal(forwardedHasKey, false);
   assert.ok(r1.result && r2.result);
   store.close();
+});
+
+
+test('EIP-3009 default validity uses supplied request clock', async () => {
+  const now = 1700000000000;
+  const account = privateKeyToAccount(generatePrivateKey());
+  const accept = makeAccept(now, { eip712Domain: { name: 'USD Coin', version: '2', chainId: 84532, verifyingContract: '0x2222222222222222222222222222222222222222' } });
+  const nonce = `0x${'ab'.repeat(32)}` as const;
+  const signature = await account.signTypedData({ domain: accept.eip712Domain!, primaryType: 'TransferWithAuthorization', types: { TransferWithAuthorization: [{ name: 'from', type: 'address' }, { name: 'to', type: 'address' }, { name: 'value', type: 'uint256' }, { name: 'validAfter', type: 'uint256' }, { name: 'validBefore', type: 'uint256' }, { name: 'nonce', type: 'bytes32' }] }, message: { from: account.address, to: accept.payTo, value: 1000000n, validAfter: 0n, validBefore: BigInt(now / 1000 + 300), nonce } });
+  const result = await verifyX402Signature({ mode: 'eip3009', accept, payment: { from: account.address, to: accept.payTo, value: '1000000', nonce, signature }, expectedBindingDigest: 'test', seenNonces: new Set(), seenBindings: new Map(), now });
+  assert.equal(result.ok, true);
 });

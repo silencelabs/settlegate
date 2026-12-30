@@ -151,6 +151,7 @@ export async function verifyX402Signature(params: {
   accept: X402AcceptOption;
   payment: X402PaymentPayload;
   expectedBindingDigest: string;
+  now?: number;
   seenNonces: Set<string>;
   seenBindings: Map<string, string>;
 }): Promise<{ ok: boolean; reason?: string }> {
@@ -197,7 +198,7 @@ export async function verifyX402Signature(params: {
         value: BigInt(params.payment.value),
         validAfter: BigInt(params.payment.validAfter ?? 0),
         validBefore: BigInt(
-          params.payment.validBefore ?? Math.floor(Date.now() / 1000) + 300,
+          params.payment.validBefore ?? Math.floor((params.now ?? Date.now()) / 1000) + 300,
         ),
         nonce: params.payment.nonce as Hex,
       },
@@ -225,9 +226,7 @@ function extractTxHash(receipt: unknown): Hex | undefined {
 
 export class X402ProxyAdapter {
   private readonly options: X402AdapterOptions;
-  private readonly seenNonces = new Set<string>();
-  private readonly seenBindings = new Map<string, string>();
-  private readonly bindings = new Map<string, X402EvidenceBinding>();
+
   private server: Server | null = null;
 
   constructor(options: X402AdapterOptions) {
@@ -235,7 +234,8 @@ export class X402ProxyAdapter {
   }
 
   public getBinding(opId: string): X402EvidenceBinding | undefined {
-    return this.bindings.get(opId);
+    const raw = this.options.store.getEvidenceBinding(opId) as (Omit<X402EvidenceBinding, 'expectedAmountRaw'> & { expectedAmountRaw: string }) | undefined;
+    return raw ? { ...raw, expectedAmountRaw: BigInt(raw.expectedAmountRaw) } : undefined;
   }
 
   public async handleRequest(params: {
@@ -266,9 +266,7 @@ export class X402ProxyAdapter {
     );
     const amountUsd = selected?.maxAmountUsd ?? 0;
     const decimals = this.options.evmVerifier?.tokenDecimals ?? 6;
-    const expectedAmountRaw = params.payment?.value
-      ? BigInt(params.payment.value)
-      : BigInt(Math.round(amountUsd * 10 ** decimals));
+    const expectedAmountRaw = BigInt(Math.round((Number.isFinite(amountUsd) && amountUsd >= 0 ? amountUsd : 0) * 10 ** decimals));
 
     const binding: X402EvidenceBinding = {
       opId,
@@ -282,7 +280,6 @@ export class X402ProxyAdapter {
         params.payment?.from ??
         '0x0000000000000000000000000000000000000000',
       to:
-        params.payment?.to ??
         selected?.payTo ??
         '0x0000000000000000000000000000000000000000',
       expectedAmountRaw,
@@ -303,6 +300,7 @@ export class X402ProxyAdapter {
       amountUsd,
       network: selected?.network ?? null,
       payTo: selected?.payTo ?? null,
+      ...(this.options.evmVerifier ? { evidence: { ...binding, expectedAmountRaw: expectedAmountRaw.toString() } } : {}),
     };
 
     const builtHandlers = this.options.handlersBuilder({
@@ -340,7 +338,8 @@ export class X402ProxyAdapter {
       builtHandlers.verifyEffect ??
       (verifierOpts
         ? async (ctx) => {
-            const currentBinding = this.bindings.get(opId) ?? binding;
+            const currentBinding = this.getBinding(opId);
+            if (!currentBinding) return { observed_effect: 'INDETERMINATE' as const, mutation_occurred: null, reason_code: 'EVIDENCE_BINDING_MISSING' };
             const txHash =
               extractTxHash(ctx.receipt) ?? currentBinding.txHash;
             const outcome = await verifyEvmSettlement(
@@ -348,13 +347,6 @@ export class X402ProxyAdapter {
               txHash,
               verifierOpts,
             );
-            const recoveredHash = extractTxHash(outcome.receipt) ?? txHash;
-            if (recoveredHash) {
-              this.bindings.set(opId, {
-                ...currentBinding,
-                txHash: recoveredHash,
-              });
-            }
             return outcome;
           }
         : undefined);
@@ -428,6 +420,25 @@ export class X402ProxyAdapter {
             };
           }
 
+          if (this.options.evmVerifier) {
+            const payment = params.payment;
+            const domain = selected.eip712Domain;
+            let valid = false;
+            try {
+              valid = Boolean(payment?.from && payment.to && payment.value && domain &&
+                /^0x[0-9a-f]{64}$/i.test(payment.nonce) &&
+                payment.to.toLowerCase() === selected.payTo.toLowerCase() &&
+                BigInt(payment.value) === expectedAmountRaw &&
+                domain.chainId === this.options.evmVerifier.expectedChainId &&
+                domain.verifyingContract.toLowerCase() === selected.asset.toLowerCase() &&
+                selected.network === `eip155:${domain.chainId}` &&
+                payment.validAfter !== undefined && payment.validBefore !== undefined &&
+                payment.validAfter < now / 1000 && payment.validBefore > now / 1000 &&
+                this.options.policy.signature_mode === 'eip3009' && this.options.policy.require_signature_binding);
+            } catch { valid = false; }
+            if (!valid) return { allowed: false, reason: 'Payment does not match required authorization', reason_code: 'POLICY_REJECTED' };
+          }
+
           if (this.options.policy.require_signature_binding) {
             if (!params.payment) {
               return {
@@ -448,8 +459,9 @@ export class X402ProxyAdapter {
               accept: selected,
               payment: params.payment,
               expectedBindingDigest: bindingDigest,
-              seenNonces: this.seenNonces,
-              seenBindings: this.seenBindings,
+              now,
+              seenNonces: new Set(),
+              seenBindings: new Map(),
             });
             if (!sigCheck.ok) {
               return {
@@ -460,9 +472,15 @@ export class X402ProxyAdapter {
             }
           }
 
-          this.bindings.set(opId, binding);
+
           return { allowed: true };
         },
+        authorizationKey: selected && params.payment && this.options.policy.require_signature_binding
+          ? computePayloadHash(this.options.policy.signature_mode === 'eip3009'
+              ? ['eip3009', selected.eip712Domain?.chainId, selected.asset.toLowerCase(), params.payment.from?.toLowerCase(), params.payment.nonce.toLowerCase()]
+              : ['mock', selected.network, params.payment.nonce])
+          : undefined,
+        evidenceBinding: { ...binding, expectedAmountRaw: expectedAmountRaw.toString() },
         executeEffect: builtHandlers.executeEffect,
         verifyEffect,
         verifyResult: builtHandlers.verifyResult,

@@ -28,7 +28,6 @@ export async function verifyEvmSettlement(
   observedTxHash: Hex | undefined,
   opts: EvmSettlementVerifierOptions,
 ): Promise<EffectVerificationOutcome> {
-  const nowUnix = opts.nowUnixSec ?? (() => Math.floor(Date.now() / 1000));
   const lookback = opts.lookbackBlocks ?? 2_000n;
   const decimals = opts.tokenDecimals ?? 6;
 
@@ -81,10 +80,10 @@ export async function verifyEvmSettlement(
 
       if (receipt.status === 'reverted') {
         return {
-          observed_effect: 'FAIL',
-          mutation_occurred: false,
-          observed_spend_usd: 0,
-          reason_code: 'TX_REVERTED',
+          observed_effect: 'INDETERMINATE',
+          mutation_occurred: null,
+          observed_spend_usd: null,
+          reason_code: 'REVERTED_TX_UNCORRELATED',
           receipt: { tx_hash: txHash, status: 'reverted', source },
         };
       }
@@ -92,7 +91,8 @@ export async function verifyEvmSettlement(
       let sawAuthorizationUsedForNonce = false;
       let sawAuthorizationCanceledForNonce = false;
       let matchedTransferValue: bigint | null = null;
-      let sawAnyAssetMutation = false;
+      let outgoingTotal = 0n;
+      let outgoingCount = 0;
       let sawUnintendedTransfer = false;
 
       for (const log of receipt.logs) {
@@ -111,7 +111,7 @@ export async function verifyEvmSettlement(
               decoded.args.nonce.toLowerCase() === binding.authorizationNonce.toLowerCase()
             ) {
               sawAuthorizationUsedForNonce = true;
-              sawAnyAssetMutation = true;
+
             }
           } else if (decoded.eventName === 'AuthorizationCanceled') {
             if (
@@ -120,7 +120,7 @@ export async function verifyEvmSettlement(
               decoded.args.nonce.toLowerCase() === binding.authorizationNonce.toLowerCase()
             ) {
               sawAuthorizationCanceledForNonce = true;
-              sawAnyAssetMutation = true;
+
             }
           } else if (decoded.eventName === 'Transfer') {
             const fromOk = decoded.args.from.toLowerCase() === binding.from.toLowerCase();
@@ -131,7 +131,8 @@ export async function verifyEvmSettlement(
               : val === binding.expectedAmountRaw;
 
             if (fromOk) {
-              sawAnyAssetMutation = true;
+              outgoingTotal += val;
+              outgoingCount += 1;
               if (toOk && amountOk) {
                 matchedTransferValue = val;
               } else {
@@ -145,9 +146,9 @@ export async function verifyEvmSettlement(
       }
 
       const nonceCorrelated =
-        !binding.authorizationNonce || sawAuthorizationUsedForNonce;
+        Boolean(binding.authorizationNonce && sawAuthorizationUsedForNonce);
 
-      if (sawAuthorizationCanceledForNonce && matchedTransferValue === null) {
+      if (sawAuthorizationCanceledForNonce && !sawAuthorizationUsedForNonce && outgoingCount === 0) {
         return {
           observed_effect: 'FAIL',
           mutation_occurred: false,
@@ -157,7 +158,7 @@ export async function verifyEvmSettlement(
         };
       }
 
-      if (matchedTransferValue !== null && nonceCorrelated) {
+      if (matchedTransferValue !== null && nonceCorrelated && !sawAuthorizationCanceledForNonce && outgoingCount === 1) {
         return {
           observed_effect: 'PASS',
           mutation_occurred: true,
@@ -171,11 +172,11 @@ export async function verifyEvmSettlement(
         };
       }
 
-      if (sawUnintendedTransfer) {
+      if (sawUnintendedTransfer && nonceCorrelated && !sawAuthorizationCanceledForNonce && outgoingCount === 1) {
         return {
           observed_effect: 'FAIL',
           mutation_occurred: true,
-          observed_spend_usd: null,
+          observed_spend_usd: Number(outgoingTotal) / 10 ** decimals,
           reason_code: 'UNINTENDED_TRANSFER',
           receipt: { tx_hash: txHash, source },
         };
@@ -183,7 +184,7 @@ export async function verifyEvmSettlement(
 
       return {
         observed_effect: 'INDETERMINATE',
-        mutation_occurred: sawAnyAssetMutation ? true : null,
+        mutation_occurred: null,
         observed_spend_usd: null,
         reason_code: 'CORRELATION_INCONCLUSIVE',
         receipt: { tx_hash: txHash, source },
@@ -191,7 +192,9 @@ export async function verifyEvmSettlement(
     };
 
     if (observedTxHash) {
-      return await evaluateCandidateTx(observedTxHash, 'known_tx');
+      const candidate = await evaluateCandidateTx(observedTxHash, 'known_tx');
+      if (candidate.observed_effect !== 'INDETERMINATE' || !binding.authorizationNonce) return candidate;
+      // A reported hash may be unrelated or reverted; search original nonce independently.
     }
 
     if (!binding.authorizationNonce) {
@@ -250,28 +253,21 @@ export async function verifyEvmSettlement(
       ),
     ];
 
-    if (usedHashes.length === 1) {
+    if (usedHashes.length === 1 && canceledHashes.length === 0) {
       return await evaluateCandidateTx(usedHashes[0], 'nonce_correlated');
     }
-    if (usedHashes.length > 1) {
+    if (usedHashes.length > 1 || (usedHashes.length > 0 && canceledHashes.length > 0)) {
       return {
         observed_effect: 'INDETERMINATE',
-        mutation_occurred: true,
+        mutation_occurred: null,
         observed_spend_usd: null,
         reason_code: 'AMBIGUOUS_AUTHORIZATION_USED',
         details: { txHashes: usedHashes },
       };
     }
 
-    if (canceledHashes.length > 0) {
-      return {
-        observed_effect: 'FAIL',
-        mutation_occurred: false,
-        observed_spend_usd: 0,
-        reason_code: 'AUTHORIZATION_CANCELED',
-        details: { txHashes: canceledHashes },
-      };
-    }
+    if (canceledHashes.length === 1) return evaluateCandidateTx(canceledHashes[0], 'nonce_correlated');
+    if (canceledHashes.length > 1) return { observed_effect: 'INDETERMINATE', mutation_occurred: null, reason_code: 'AMBIGUOUS_CANCELLATION' };
 
     const nonceConsumed = await opts.client.readContract({
       address: binding.asset,
@@ -289,23 +285,16 @@ export async function verifyEvmSettlement(
       };
     }
 
-    const isExpired =
-      binding.validBeforeUnix !== undefined && nowUnix() > binding.validBeforeUnix;
-    if (isExpired) {
-      return {
-        observed_effect: 'FAIL',
-        mutation_occurred: false,
-        observed_spend_usd: 0,
-        reason_code: 'AUTHORIZATION_EXPIRED_UNUSED',
-      };
+    // An unused authorization at a sufficiently confirmed block after expiry
+    // is stronger evidence than a local wall clock or latest-state read.
+    const confirmedBlock = await opts.client.getBlock({ blockTag: 'finalized' });
+    if (confirmedBlock.number !== null && binding.validBeforeUnix !== undefined &&
+        confirmedBlock.timestamp > BigInt(binding.validBeforeUnix) &&
+        latestBlock - confirmedBlock.number + 1n >= BigInt(opts.requiredConfirmations)) {
+      const usedAtFinalized = await opts.client.readContract({ address: binding.asset, abi: EIP3009_ABI, functionName: 'authorizationState', args: [binding.from, binding.authorizationNonce], blockNumber: confirmedBlock.number });
+      if (!usedAtFinalized) return { observed_effect: 'FAIL', mutation_occurred: false, observed_spend_usd: 0, reason_code: 'AUTHORIZATION_EXPIRED_UNUSED' };
     }
-
-    return {
-      observed_effect: 'INDETERMINATE',
-      mutation_occurred: false,
-      observed_spend_usd: null,
-      reason_code: 'AUTHORIZATION_ACTIVE_UNUSED',
-    };
+    return { observed_effect: 'INDETERMINATE', mutation_occurred: null, observed_spend_usd: null, reason_code: 'AUTHORIZATION_UNUSED_NOT_FINAL' };
   } catch (err) {
     return {
       observed_effect: 'INDETERMINATE',

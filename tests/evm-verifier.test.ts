@@ -83,7 +83,7 @@ test('PASS + mutation_occurred=true when exact Transfer and AuthorizationUsed ma
       blockNumber: 100n,
       status: 'success',
       logs: [
-        makeTransferLog(FROM, OTHER, 999_999n),
+        makeTransferLog(OTHER, TO, 999_999n),
         makeTransferLog(FROM, TO, 1_000_000n),
         makeAuthUsedLog(FROM, NONCE),
       ],
@@ -148,6 +148,9 @@ test('Lost tx_hash correlates via AuthorizationUsed and promotes to PASS with re
   assert.equal(res.record.observed_effect, 'PASS');
   assert.equal(res.record.mutation_occurred, true);
   assert.equal(res.record.effect_attempts, 1);
+  const replay = await engine.execute({ opId: 'lost-resp-1', protocol: 'x402', payload: { nonce: NONCE }, amountUsd: 1, now: 1001 }, { executeEffect: async () => { effectCalls++; throw new Error('duplicate'); } });
+  assert.equal(replay.kind, 'REPLAYED');
+  assert.equal(effectCalls, 1);
 });
 
 test('Unintended transfer sets FAIL + mutation_occurred=true and counts in spend accounting', async () => {
@@ -162,7 +165,7 @@ test('Unintended transfer sets FAIL + mutation_occurred=true and counts in spend
     getTransactionReceipt: async () => ({
       blockNumber: 100n,
       status: 'success',
-      logs: [makeTransferLog(FROM, OTHER, 1_000_000n)],
+      logs: [makeTransferLog(FROM, OTHER, 1_000_000n), makeAuthUsedLog(FROM, NONCE)],
     }),
   } as unknown as PublicClient;
 
@@ -190,6 +193,8 @@ test('Unintended transfer sets FAIL + mutation_occurred=true and counts in spend
 
 test('Reverted tx and nonce consumption without AuthorizationUsed keep safe classifications', async () => {
   const revertedClient = {
+    getLogs: async () => [],
+    readContract: async () => true,
     getChainId: async () => 84532,
     getBlockNumber: async () => 105n,
     getTransactionReceipt: async () => ({
@@ -204,9 +209,9 @@ test('Reverted tx and nonce consumption without AuthorizationUsed keep safe clas
     expectedChainId: 84532,
     requiredConfirmations: 2,
   });
-  assert.equal(reverted.observed_effect, 'FAIL');
-  assert.equal(reverted.mutation_occurred, false);
-  assert.equal(reverted.observed_spend_usd, 0);
+  assert.equal(reverted.observed_effect, 'INDETERMINATE');
+  assert.equal(reverted.mutation_occurred, null);
+  assert.equal(reverted.observed_spend_usd, null);
 
   const uncorrelatedNonceClient = {
     getChainId: async () => 84532,
@@ -231,6 +236,7 @@ test('Opt-in Base Sepolia live verification when SETTLEGATE_LIVE_E2E=1', async (
     return;
   }
 
+  assert.ok(process.env.SETTLEGATE_E2E_NONCE && process.env.SETTLEGATE_E2E_FROM && process.env.SETTLEGATE_E2E_TO, 'Supply original authorization evidence');
   const rpcUrl = process.env.SETTLEGATE_E2E_RPC_URL ?? 'https://sepolia.base.org';
   const client = createPublicClient({ chain: baseSepolia, transport: http(rpcUrl) }) as unknown as PublicClient;
   const txHash = process.env.SETTLEGATE_E2E_TX_HASH as Hex;
@@ -246,5 +252,6 @@ test('Opt-in Base Sepolia live verification when SETTLEGATE_LIVE_E2E=1', async (
     { client, expectedChainId: 84532, requiredConfirmations: 1 },
   );
 
-  assert.ok(['PASS', 'FAIL', 'INDETERMINATE'].includes(res.observed_effect));
+  assert.equal(res.observed_effect, 'PASS');
+  assert.equal(res.mutation_occurred, true);
 });
