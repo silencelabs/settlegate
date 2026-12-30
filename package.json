@@ -1,0 +1,29 @@
+{
+  "name": "settlegate",
+  "version": "0.1.0",
+  "description": "Protocol-agnostic safety proxy and idempotency runtime for autonomous agent actions and payments",
+  "type": "module",
+  "main": "dist/src/cli.js",
+  "bin": {
+    "settlegate": "./dist/src/cli.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test dist/tests/*.test.js",
+    "start": "node dist/src/cli.js start"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.7.0",
+    "viem": "^2.21.0",
+    "yaml": "^2.6.0"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.11",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}

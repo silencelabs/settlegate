@@ -1,0 +1,26 @@
+version: 0.1
+node_id: settlegate-local-01
+
+storage:
+  sqlite_path: ./data/settlegate.db
+  lease_ttl_ms: 30000
+
+policy:
+  max_payment_per_call_usd: 5.00
+  rolling_60m_spend_cap_usd: 25.00
+  quote_max_age_seconds: 60
+  require_signature_binding: true
+  signature_mode: eip3009 # eip3009 | mock
+
+reconciliation:
+  max_attempts: 5
+  backoff_ms: 250
+  lookup_timeout_ms: 3000
+
+adapters:
+  x402:
+    listen_port: 8402
+    upstream_url: http://127.0.0.1:9402
+  mcp:
+    transport: stdio # stdio | http
+    log_target: stderr # stderr | sqlite
