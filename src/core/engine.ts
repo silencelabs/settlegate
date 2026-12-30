@@ -20,6 +20,30 @@ export interface EffectOutcome {
   result?: unknown;
 }
 
+export interface EffectVerificationContext {
+  opId: string;
+  protocol: 'x402' | 'mcp' | 'core';
+  record: ExecutionRecord;
+  receipt: unknown;
+  result: unknown;
+  attempt: number;
+  phase: 'post_effect' | 'reconciliation';
+}
+
+export interface EffectVerificationOutcome {
+  observed_effect: Exclude<BoundaryState, 'NOT_APPLICABLE'>;
+  mutation_occurred: boolean | null;
+  observed_spend_usd?: number | null;
+  reason_code?: ReasonCode;
+  receipt?: unknown;
+  result?: unknown;
+  details?: Record<string, unknown>;
+}
+
+export type VerifyEffectFn = (
+  ctx: EffectVerificationContext,
+) => Promise<EffectVerificationOutcome> | EffectVerificationOutcome;
+
 export interface SchemaVerificationResult {
   usable_result: 'PASS' | 'FAIL';
   reason?: string;
@@ -28,6 +52,8 @@ export interface SchemaVerificationResult {
 export interface LookupVerificationResult {
   resolved: boolean;
   observed_effect?: 'PASS' | 'FAIL' | 'INDETERMINATE';
+  mutation_occurred?: boolean | null;
+  observed_spend_usd?: number | null;
   reason_code?: ReasonCode;
   receipt?: unknown;
   result?: unknown;
@@ -55,6 +81,8 @@ export interface ExecutionHandlers {
     payload: unknown;
     amountUsd: number;
   }) => Promise<EffectOutcome>;
+
+  verifyEffect?: VerifyEffectFn;
 
   verifyResult?: (input: {
     opId: string;
@@ -131,32 +159,6 @@ export class ExecutionEngine {
     this.config = config;
   }
 
-  private appendAudit(
-    opId: string,
-    eventType: string,
-    fromStatus: string | null,
-    toStatus: string | null,
-    reasonCode: ReasonCode,
-    detail: unknown = null,
-    now = Date.now(),
-  ): void {
-    this.store.db
-      .prepare(
-        `INSERT INTO audit_events
-          (op_id, event_type, from_status, to_status, reason_code, detail_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        opId,
-        eventType,
-        fromStatus,
-        toStatus,
-        reasonCode,
-        detail === null ? null : JSON.stringify(detail),
-        now,
-      );
-  }
-
   private persistRecordState(
     opId: string,
     patch: {
@@ -164,6 +166,8 @@ export class ExecutionEngine {
       valid_request: BoundaryState;
       observed_effect: BoundaryState;
       usable_result: BoundaryState;
+      mutation_occurred?: boolean | null;
+      observed_spend_usd?: number | null;
       effect_attempts?: number;
       result_recovery_attempts?: number;
       reason_code: ReasonCode;
@@ -178,6 +182,14 @@ export class ExecutionEngine {
       throw new Error(`Missing execution_records row for op_id=${opId}`);
     }
 
+    const nextMutation =
+      patch.mutation_occurred !== undefined
+        ? patch.mutation_occurred
+        : current.mutation_occurred;
+    const nextSpend =
+      patch.observed_spend_usd !== undefined
+        ? patch.observed_spend_usd
+        : current.observed_spend_usd;
     const nextEffectAttempts = patch.effect_attempts ?? current.effect_attempts;
     const nextRecoveryAttempts =
       patch.result_recovery_attempts ?? current.result_recovery_attempts;
@@ -197,6 +209,8 @@ export class ExecutionEngine {
              valid_request = ?,
              observed_effect = ?,
              usable_result = ?,
+             mutation_occurred = ?,
+             observed_spend_usd = ?,
              effect_attempts = ?,
              result_recovery_attempts = ?,
              reason_code = ?,
@@ -211,6 +225,8 @@ export class ExecutionEngine {
         patch.valid_request,
         patch.observed_effect,
         patch.usable_result,
+        nextMutation === null ? null : nextMutation ? 1 : 0,
+        nextSpend,
         nextEffectAttempts,
         nextRecoveryAttempts,
         patch.reason_code,
@@ -221,7 +237,7 @@ export class ExecutionEngine {
         opId,
       );
 
-    this.appendAudit(
+    this.store.appendAudit(
       opId,
       'STATE_UPDATED',
       current.status,
@@ -231,6 +247,8 @@ export class ExecutionEngine {
         valid_request: patch.valid_request,
         observed_effect: patch.observed_effect,
         usable_result: patch.usable_result,
+        mutation_occurred: nextMutation,
+        observed_spend_usd: nextSpend,
         effect_attempts: nextEffectAttempts,
         result_recovery_attempts: nextRecoveryAttempts,
       },
@@ -285,7 +303,6 @@ export class ExecutionEngine {
       };
     }
 
-    // claim.kind === 'ACQUIRED'
     if (handlers.validatePolicy) {
       const check = await handlers.validatePolicy({
         opId: req.opId,
@@ -302,6 +319,8 @@ export class ExecutionEngine {
             valid_request: 'FAIL',
             observed_effect: 'NOT_APPLICABLE',
             usable_result: 'NOT_APPLICABLE',
+            mutation_occurred: false,
+            observed_spend_usd: 0,
             effect_attempts: 0,
             result_recovery_attempts: 0,
             reason_code: check.reason_code ?? 'POLICY_REJECTED',
@@ -319,13 +338,12 @@ export class ExecutionEngine {
       }
     }
 
-    const currentBeforeEffect = this.store.getRecord(req.opId)!;
-    if (
-      currentBeforeEffect.effect_attempts >= 1 ||
-      currentBeforeEffect.observed_effect === 'PASS'
-    ) {
-      return this.handleReplayOrRecovery(currentBeforeEffect, handlers, now);
+    const reservation = this.store.reserveEffectAttempt({ opId: req.opId, now });
+    if (!reservation.reserved) {
+      return this.handleReplayOrRecovery(reservation.record, handlers, now);
     }
+
+    const reservedAttempts = reservation.record.effect_attempts;
 
     let effectOutcome: EffectOutcome;
     try {
@@ -342,54 +360,138 @@ export class ExecutionEngine {
       };
     }
 
-    const nextEffectAttempts = currentBeforeEffect.effect_attempts + 1;
-    const receiptJson =
+    const initialReceiptJson =
       effectOutcome.receipt !== undefined
         ? JSON.stringify(effectOutcome.receipt)
         : null;
-    const resultJson =
+    const initialResultJson =
       effectOutcome.result !== undefined
         ? JSON.stringify(effectOutcome.result)
         : null;
 
-    if (effectOutcome.observed_effect !== 'PASS') {
-      const reasonCode: ReasonCode =
-        effectOutcome.reason_code ?? 'AMBIGUOUS_RESPONSE';
+    let observedEffect = effectOutcome.observed_effect;
+    let mutationOccurred: boolean | null =
+      observedEffect === 'PASS' ? true : observedEffect === 'FAIL' ? false : null;
+    let observedSpendUsd: number | null =
+      observedEffect === 'PASS' ? amountUsd : observedEffect === 'FAIL' ? 0 : null;
+    let reasonCode: ReasonCode =
+      effectOutcome.reason_code ??
+      (observedEffect === 'PASS' ? null : 'AMBIGUOUS_RESPONSE');
+    let receiptJson: string | null = initialReceiptJson;
+    let resultJson: string | null = initialResultJson;
+
+    const stagedRecord = this.persistRecordState(
+      req.opId,
+      {
+        status: observedEffect === 'INDETERMINATE' ? 'INDETERMINATE' : 'COMPLETED',
+        valid_request: 'PASS',
+        observed_effect: observedEffect,
+        usable_result: 'NOT_APPLICABLE',
+        mutation_occurred: mutationOccurred,
+        observed_spend_usd: observedSpendUsd,
+        effect_attempts: reservedAttempts,
+        reason_code: reasonCode,
+        receipt_json: receiptJson,
+        result_json: resultJson,
+        lease_expires_at: null,
+      },
+      now,
+    );
+
+    if (handlers.verifyEffect) {
+      const verified = await handlers.verifyEffect({
+        opId: req.opId,
+        protocol: req.protocol,
+        record: stagedRecord,
+        receipt: safeJsonParse(receiptJson),
+        result: safeJsonParse(resultJson),
+        attempt: reservedAttempts,
+        phase: 'post_effect',
+      });
+
+      observedEffect = verified.observed_effect;
+      mutationOccurred = verified.mutation_occurred;
+      observedSpendUsd =
+        verified.observed_spend_usd !== undefined
+          ? verified.observed_spend_usd
+          : observedEffect === 'PASS'
+            ? amountUsd
+            : null;
+      reasonCode = verified.reason_code ?? (observedEffect === 'PASS' ? null : reasonCode);
+      if (verified.receipt !== undefined) {
+        receiptJson = JSON.stringify(verified.receipt);
+      }
+      if (verified.result !== undefined) {
+        resultJson = JSON.stringify(verified.result);
+      }
+
+      this.store.appendAudit(
+        req.opId,
+        'EFFECT_VERIFIED',
+        stagedRecord.status,
+        observedEffect === 'INDETERMINATE' ? 'INDETERMINATE' : 'COMPLETED',
+        reasonCode,
+        {
+          phase: 'post_effect',
+          observed_effect: observedEffect,
+          mutation_occurred: mutationOccurred,
+          observed_spend_usd: observedSpendUsd,
+          details: verified.details ?? null,
+        },
+        now,
+      );
+    }
+
+    if (observedEffect === 'INDETERMINATE') {
       const quarantined = this.persistRecordState(
         req.opId,
         {
-          status:
-            effectOutcome.observed_effect === 'FAIL'
-              ? 'COMPLETED'
-              : 'INDETERMINATE',
+          status: 'INDETERMINATE',
           valid_request: 'PASS',
-          observed_effect: effectOutcome.observed_effect,
+          observed_effect: 'INDETERMINATE',
           usable_result: 'NOT_APPLICABLE',
-          effect_attempts: nextEffectAttempts,
-          reason_code: reasonCode,
+          mutation_occurred: mutationOccurred,
+          observed_spend_usd: observedSpendUsd,
+          effect_attempts: reservedAttempts,
+          reason_code: reasonCode ?? 'UNCONFIRMED_SETTLEMENT',
           receipt_json: receiptJson,
           result_json: resultJson,
           lease_expires_at: null,
         },
         now,
       );
+      return this.handleIndeterminateQuarantine(quarantined, handlers, now);
+    }
 
-      if (effectOutcome.observed_effect === 'INDETERMINATE') {
-        return this.handleIndeterminateQuarantine(quarantined, handlers, now);
-      }
-
+    if (observedEffect === 'FAIL') {
+      const failed = this.persistRecordState(
+        req.opId,
+        {
+          status: 'COMPLETED',
+          valid_request: 'PASS',
+          observed_effect: 'FAIL',
+          usable_result: 'NOT_APPLICABLE',
+          mutation_occurred: mutationOccurred,
+          observed_spend_usd: observedSpendUsd,
+          effect_attempts: reservedAttempts,
+          reason_code: reasonCode ?? 'AMBIGUOUS_RESPONSE',
+          receipt_json: receiptJson,
+          result_json: resultJson,
+          lease_expires_at: null,
+        },
+        now,
+      );
       return {
         kind: 'EXECUTED',
         http_status: 200,
         op_id: req.opId,
         replayed: false,
-        record: quarantined,
-        receipt: effectOutcome.receipt ?? null,
-        result: effectOutcome.result ?? null,
+        record: failed,
+        receipt: safeJsonParse(failed.receipt_json),
+        result: safeJsonParse(failed.result_json),
       };
     }
 
-    // observed_effect === 'PASS' (permanently locked against second mutation)
     const settled = this.persistRecordState(
       req.opId,
       {
@@ -397,7 +499,9 @@ export class ExecutionEngine {
         valid_request: 'PASS',
         observed_effect: 'PASS',
         usable_result: 'NOT_APPLICABLE',
-        effect_attempts: nextEffectAttempts,
+        mutation_occurred: mutationOccurred ?? true,
+        observed_spend_usd: observedSpendUsd,
+        effect_attempts: reservedAttempts,
         reason_code: null,
         receipt_json: receiptJson,
         result_json: resultJson,
@@ -414,7 +518,10 @@ export class ExecutionEngine {
     handlers: ExecutionHandlers,
     now: number,
   ): Promise<EngineResponse> {
-    if (!handlers.reconcileLookup) {
+    const hasVerifier = Boolean(handlers.verifyEffect);
+    const hasLookup = Boolean(handlers.reconcileLookup);
+
+    if (!hasVerifier && !hasLookup) {
       const locked = this.persistRecordState(
         record.op_id,
         {
@@ -422,6 +529,8 @@ export class ExecutionEngine {
           valid_request: record.valid_request,
           observed_effect: 'INDETERMINATE',
           usable_result: 'NOT_APPLICABLE',
+          mutation_occurred: record.mutation_occurred,
+          observed_spend_usd: record.observed_spend_usd,
           reason_code: record.reason_code ?? 'NO_VERIFIER_CONFIGURED',
           lease_expires_at: null,
         },
@@ -442,79 +551,190 @@ export class ExecutionEngine {
     let current = record;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      const lookup = await handlers.reconcileLookup({
-        opId: record.op_id,
-        attempt,
-        record: current,
-      });
+      if (hasVerifier && handlers.verifyEffect) {
+        const verified = await handlers.verifyEffect({
+          opId: record.op_id,
+          protocol: record.protocol,
+          record: current,
+          receipt: safeJsonParse(current.receipt_json),
+          result: safeJsonParse(current.result_json),
+          attempt,
+          phase: 'reconciliation',
+        });
 
-      if (lookup.resolved && lookup.observed_effect === 'PASS') {
-        const reconciled = this.persistRecordState(
+        const nextReceiptJson =
+          verified.receipt !== undefined
+            ? JSON.stringify(verified.receipt)
+            : current.receipt_json;
+        const nextResultJson =
+          verified.result !== undefined
+            ? JSON.stringify(verified.result)
+            : current.result_json;
+        const nextSpend =
+          verified.observed_spend_usd !== undefined
+            ? verified.observed_spend_usd
+            : current.observed_spend_usd;
+
+        if (verified.observed_effect === 'PASS') {
+          const reconciled = this.persistRecordState(
+            record.op_id,
+            {
+              status: 'COMPLETED',
+              valid_request: 'PASS',
+              observed_effect: 'PASS',
+              usable_result: 'NOT_APPLICABLE',
+              mutation_occurred: verified.mutation_occurred,
+              observed_spend_usd: nextSpend,
+              reason_code: null,
+              receipt_json: nextReceiptJson,
+              result_json: nextResultJson,
+              lease_expires_at: null,
+            },
+            now,
+          );
+          return this.verifyAndOptionallyRecover(reconciled, handlers, true, now);
+        }
+
+        if (verified.observed_effect === 'FAIL') {
+          const failed = this.persistRecordState(
+            record.op_id,
+            {
+              status: 'COMPLETED',
+              valid_request: 'PASS',
+              observed_effect: 'FAIL',
+              usable_result: 'NOT_APPLICABLE',
+              mutation_occurred: verified.mutation_occurred,
+              observed_spend_usd: nextSpend,
+              reason_code: verified.reason_code ?? 'UNCONFIRMED_SETTLEMENT',
+              receipt_json: nextReceiptJson,
+              result_json: nextResultJson,
+              lease_expires_at: null,
+            },
+            now,
+          );
+          return {
+            kind: 'RECONCILED',
+            http_status: 200,
+            op_id: record.op_id,
+            replayed: true,
+            record: failed,
+            receipt: safeJsonParse(failed.receipt_json),
+            result: safeJsonParse(failed.result_json),
+          };
+        }
+
+        current = this.persistRecordState(
           record.op_id,
           {
-            status: 'COMPLETED',
-            valid_request: 'PASS',
-            observed_effect: 'PASS',
+            status: 'INDETERMINATE',
+            valid_request: current.valid_request,
+            observed_effect: 'INDETERMINATE',
             usable_result: 'NOT_APPLICABLE',
-            reason_code: null,
-            receipt_json:
-              lookup.receipt !== undefined
-                ? JSON.stringify(lookup.receipt)
-                : current.receipt_json,
-            result_json:
-              lookup.result !== undefined
-                ? JSON.stringify(lookup.result)
-                : current.result_json,
+            mutation_occurred: verified.mutation_occurred,
+            observed_spend_usd: nextSpend,
+            reason_code:
+              verified.reason_code ??
+              current.reason_code ??
+              'UNCONFIRMED_SETTLEMENT',
+            receipt_json: nextReceiptJson,
+            result_json: nextResultJson,
             lease_expires_at: null,
           },
           now,
         );
-        return this.verifyAndOptionallyRecover(reconciled, handlers, true, now);
-      }
+      } else if (handlers.reconcileLookup) {
+        const lookup = await handlers.reconcileLookup({
+          opId: record.op_id,
+          attempt,
+          record: current,
+        });
 
-      if (lookup.resolved && lookup.observed_effect === 'FAIL') {
-        const failed = this.persistRecordState(
+        if (lookup.resolved && lookup.observed_effect === 'PASS') {
+          const reconciled = this.persistRecordState(
+            record.op_id,
+            {
+              status: 'COMPLETED',
+              valid_request: 'PASS',
+              observed_effect: 'PASS',
+              usable_result: 'NOT_APPLICABLE',
+              mutation_occurred: lookup.mutation_occurred ?? true,
+              observed_spend_usd:
+                lookup.observed_spend_usd !== undefined
+                  ? lookup.observed_spend_usd
+                  : current.amount_usd,
+              reason_code: null,
+              receipt_json:
+                lookup.receipt !== undefined
+                  ? JSON.stringify(lookup.receipt)
+                  : current.receipt_json,
+              result_json:
+                lookup.result !== undefined
+                  ? JSON.stringify(lookup.result)
+                  : current.result_json,
+              lease_expires_at: null,
+            },
+            now,
+          );
+          return this.verifyAndOptionallyRecover(reconciled, handlers, true, now);
+        }
+
+        if (lookup.resolved && lookup.observed_effect === 'FAIL') {
+          const failed = this.persistRecordState(
+            record.op_id,
+            {
+              status: 'COMPLETED',
+              valid_request: 'PASS',
+              observed_effect: 'FAIL',
+              usable_result: 'NOT_APPLICABLE',
+              mutation_occurred: lookup.mutation_occurred ?? false,
+              observed_spend_usd:
+                lookup.observed_spend_usd !== undefined
+                  ? lookup.observed_spend_usd
+                  : 0,
+              reason_code: lookup.reason_code ?? 'UNCONFIRMED_SETTLEMENT',
+              receipt_json:
+                lookup.receipt !== undefined
+                  ? JSON.stringify(lookup.receipt)
+                  : current.receipt_json,
+              lease_expires_at: null,
+            },
+            now,
+          );
+          return {
+            kind: 'RECONCILED',
+            http_status: 200,
+            op_id: record.op_id,
+            replayed: true,
+            record: failed,
+            receipt: safeJsonParse(failed.receipt_json),
+            result: safeJsonParse(failed.result_json),
+          };
+        }
+
+        current = this.persistRecordState(
           record.op_id,
           {
-            status: 'COMPLETED',
-            valid_request: 'PASS',
-            observed_effect: 'FAIL',
+            status: 'INDETERMINATE',
+            valid_request: current.valid_request,
+            observed_effect: 'INDETERMINATE',
             usable_result: 'NOT_APPLICABLE',
-            reason_code: lookup.reason_code ?? 'UNCONFIRMED_SETTLEMENT',
-            receipt_json:
-              lookup.receipt !== undefined
-                ? JSON.stringify(lookup.receipt)
-                : current.receipt_json,
+            mutation_occurred:
+              lookup.mutation_occurred !== undefined
+                ? lookup.mutation_occurred
+                : current.mutation_occurred,
+            observed_spend_usd:
+              lookup.observed_spend_usd !== undefined
+                ? lookup.observed_spend_usd
+                : current.observed_spend_usd,
+            reason_code:
+              lookup.reason_code ??
+              current.reason_code ??
+              'UNCONFIRMED_SETTLEMENT',
             lease_expires_at: null,
           },
           now,
         );
-        return {
-          kind: 'RECONCILED',
-          http_status: 200,
-          op_id: record.op_id,
-          replayed: true,
-          record: failed,
-          receipt: safeJsonParse(failed.receipt_json),
-          result: safeJsonParse(failed.result_json),
-        };
       }
-
-      current = this.persistRecordState(
-        record.op_id,
-        {
-          status: 'INDETERMINATE',
-          valid_request: current.valid_request,
-          observed_effect: 'INDETERMINATE',
-          usable_result: 'NOT_APPLICABLE',
-          reason_code:
-            lookup.reason_code ??
-            current.reason_code ??
-            'UNCONFIRMED_SETTLEMENT',
-          lease_expires_at: null,
-        },
-        now,
-      );
 
       if (attempt < maxAttempts) {
         await sleep(this.config.reconciliation.backoff_ms);
@@ -609,9 +829,11 @@ export class ExecutionEngine {
           {
             status: 'COMPLETED',
             valid_request: 'PASS',
-            observed_effect: 'PASS',
+            observed_effect: current.observed_effect,
             usable_result: 'FAIL',
-            effect_attempts: current.effect_attempts, // never incremented by recovery
+            mutation_occurred: current.mutation_occurred,
+            observed_spend_usd: current.observed_spend_usd,
+            effect_attempts: current.effect_attempts,
             result_recovery_attempts: nextRecoveryAttempt,
             reason_code: current.reason_code,
             receipt_json:
@@ -640,11 +862,13 @@ export class ExecutionEngine {
             {
               status: 'COMPLETED',
               valid_request: 'PASS',
-              observed_effect: 'PASS',
+              observed_effect: current.observed_effect,
               usable_result: 'PASS',
+              mutation_occurred: current.mutation_occurred,
+              observed_spend_usd: current.observed_spend_usd,
               effect_attempts: current.effect_attempts,
               result_recovery_attempts: current.result_recovery_attempts,
-              reason_code: null,
+              reason_code: current.reason_code,
               lease_expires_at: null,
             },
             now,
@@ -667,8 +891,10 @@ export class ExecutionEngine {
       {
         status: 'COMPLETED',
         valid_request: 'PASS',
-        observed_effect: 'PASS',
+        observed_effect: current.observed_effect,
         usable_result: check.usable_result,
+        mutation_occurred: current.mutation_occurred,
+        observed_spend_usd: current.observed_spend_usd,
         effect_attempts: current.effect_attempts,
         result_recovery_attempts: current.result_recovery_attempts,
         reason_code: current.reason_code,

@@ -1,6 +1,11 @@
 import { createHash } from 'node:crypto';
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { verifyTypedData, type Address, type Hex } from 'viem';
+import {
+  createServer,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from 'node:http';
+import { verifyTypedData, type Address, type Hex, type PublicClient } from 'viem';
 import {
   ExecutionEngine,
   type ExecutionHandlers,
@@ -9,6 +14,10 @@ import {
   computePayloadHash,
   type SettleGateStore,
 } from '../core/store.js';
+import {
+  verifyEvmSettlement,
+  type EvmSettlementVerifierOptions,
+} from '../verifiers/evm-tx.js';
 
 export type SignatureMode = 'eip3009' | 'mock';
 
@@ -41,6 +50,20 @@ export interface X402PaymentPayload {
   body?: unknown;
 }
 
+export interface X402EvidenceBinding {
+  opId: string;
+  chainId: number;
+  asset: Address;
+  from: Address;
+  to: Address;
+  expectedAmountRaw: bigint;
+  allowMinimumAmount?: boolean;
+  authorizationNonce?: Hex;
+  validAfterUnix?: number;
+  validBeforeUnix?: number;
+  txHash?: Hex;
+}
+
 export interface X402PolicyConfig {
   max_payment_per_call_usd: number;
   rolling_60m_spend_cap_usd: number;
@@ -54,12 +77,22 @@ export interface X402AdapterOptions {
   engine: ExecutionEngine;
   policy: X402PolicyConfig;
   upstreamUrl: string;
+  evmVerifier?: {
+    client: PublicClient;
+    expectedChainId: number;
+    requiredConfirmations: number;
+    lookbackBlocks?: bigint;
+    tokenDecimals?: number;
+    allowMinimumAmount?: boolean;
+    nowUnixSec?: () => number;
+  };
   handlersBuilder: (ctx: {
     opId: string;
     method: string;
     url: string;
     selectedAccept: X402AcceptOption;
     payment: X402PaymentPayload;
+    binding: X402EvidenceBinding;
   }) => ExecutionHandlers;
 }
 
@@ -148,7 +181,10 @@ export async function verifyX402Signature(params: {
       return { ok: false, reason: 'Missing EIP-3009 authorization fields' };
     }
     if (!params.accept.eip712Domain) {
-      return { ok: false, reason: 'Missing EIP-712 domain for EIP-3009 verification' };
+      return {
+        ok: false,
+        reason: 'Missing EIP-712 domain for EIP-3009 verification',
+      };
     }
     const valid = await verifyTypedData({
       address: params.payment.from,
@@ -160,7 +196,9 @@ export async function verifyX402Signature(params: {
         to: params.payment.to,
         value: BigInt(params.payment.value),
         validAfter: BigInt(params.payment.validAfter ?? 0),
-        validBefore: BigInt(params.payment.validBefore ?? Math.floor(Date.now() / 1000) + 300),
+        validBefore: BigInt(
+          params.payment.validBefore ?? Math.floor(Date.now() / 1000) + 300,
+        ),
         nonce: params.payment.nonce as Hex,
       },
       signature: params.payment.signature as Hex,
@@ -175,14 +213,29 @@ export async function verifyX402Signature(params: {
   return { ok: true };
 }
 
+function extractTxHash(receipt: unknown): Hex | undefined {
+  if (!receipt || typeof receipt !== 'object') return undefined;
+  const r = receipt as Record<string, unknown>;
+  const candidate = r.tx_hash ?? r.transactionHash ?? r.txHash;
+  if (typeof candidate === 'string' && candidate.startsWith('0x')) {
+    return candidate as Hex;
+  }
+  return undefined;
+}
+
 export class X402ProxyAdapter {
   private readonly options: X402AdapterOptions;
   private readonly seenNonces = new Set<string>();
   private readonly seenBindings = new Map<string, string>();
+  private readonly bindings = new Map<string, X402EvidenceBinding>();
   private server: Server | null = null;
 
   constructor(options: X402AdapterOptions) {
     this.options = options;
+  }
+
+  public getBinding(opId: string): X402EvidenceBinding | undefined {
+    return this.bindings.get(opId);
   }
 
   public async handleRequest(params: {
@@ -207,8 +260,41 @@ export class X402ProxyAdapter {
       nonce: params.payment?.nonce,
     });
 
-    const selected = selectAcceptOption(params.accepts, params.payment?.acceptedIndex);
+    const selected = selectAcceptOption(
+      params.accepts,
+      params.payment?.acceptedIndex,
+    );
     const amountUsd = selected?.maxAmountUsd ?? 0;
+    const decimals = this.options.evmVerifier?.tokenDecimals ?? 6;
+    const expectedAmountRaw = params.payment?.value
+      ? BigInt(params.payment.value)
+      : BigInt(Math.round(amountUsd * 10 ** decimals));
+
+    const binding: X402EvidenceBinding = {
+      opId,
+      chainId:
+        selected?.eip712Domain?.chainId ??
+        this.options.evmVerifier?.expectedChainId ??
+        84532,
+      asset:
+        selected?.asset ?? '0x0000000000000000000000000000000000000000',
+      from:
+        params.payment?.from ??
+        '0x0000000000000000000000000000000000000000',
+      to:
+        params.payment?.to ??
+        selected?.payTo ??
+        '0x0000000000000000000000000000000000000000',
+      expectedAmountRaw,
+      allowMinimumAmount:
+        this.options.evmVerifier?.allowMinimumAmount ?? false,
+      authorizationNonce:
+        params.payment?.nonce && params.payment.nonce.startsWith('0x')
+          ? (params.payment.nonce as Hex)
+          : undefined,
+      validAfterUnix: params.payment?.validAfter,
+      validBeforeUnix: params.payment?.validBefore,
+    };
 
     const canonicalPayload = {
       method: params.method.toUpperCase(),
@@ -218,6 +304,60 @@ export class X402ProxyAdapter {
       network: selected?.network ?? null,
       payTo: selected?.payTo ?? null,
     };
+
+    const builtHandlers = this.options.handlersBuilder({
+      opId,
+      method: params.method,
+      url: params.url,
+      selectedAccept: selected ?? {
+        scheme: 'exact',
+        network: 'base-sepolia',
+        maxAmountUsd: 0,
+        payTo: '0x0000000000000000000000000000000000000000',
+        asset: '0x0000000000000000000000000000000000000000',
+        quoteIssuedAtMs: now,
+      },
+      payment: params.payment ?? {
+        nonce: '0x00',
+        signature: '',
+      },
+      binding,
+    });
+
+    const verifierOpts: EvmSettlementVerifierOptions | undefined =
+      this.options.evmVerifier
+        ? {
+            client: this.options.evmVerifier.client,
+            expectedChainId: this.options.evmVerifier.expectedChainId,
+            requiredConfirmations: this.options.evmVerifier.requiredConfirmations,
+            lookbackBlocks: this.options.evmVerifier.lookbackBlocks,
+            tokenDecimals: this.options.evmVerifier.tokenDecimals,
+            nowUnixSec: this.options.evmVerifier.nowUnixSec,
+          }
+        : undefined;
+
+    const verifyEffect =
+      builtHandlers.verifyEffect ??
+      (verifierOpts
+        ? async (ctx) => {
+            const currentBinding = this.bindings.get(opId) ?? binding;
+            const txHash =
+              extractTxHash(ctx.receipt) ?? currentBinding.txHash;
+            const outcome = await verifyEvmSettlement(
+              currentBinding,
+              txHash,
+              verifierOpts,
+            );
+            const recoveredHash = extractTxHash(outcome.receipt) ?? txHash;
+            if (recoveredHash) {
+              this.bindings.set(opId, {
+                ...currentBinding,
+                txHash: recoveredHash,
+              });
+            }
+            return outcome;
+          }
+        : undefined);
 
     const response = await this.options.engine.execute(
       {
@@ -265,7 +405,9 @@ export class X402ProxyAdapter {
             };
           }
 
-          if (selected.maxAmountUsd > this.options.policy.max_payment_per_call_usd) {
+          if (
+            selected.maxAmountUsd > this.options.policy.max_payment_per_call_usd
+          ) {
             return {
               allowed: false,
               reason: 'Payment exceeds per-call cap',
@@ -275,7 +417,10 @@ export class X402ProxyAdapter {
 
           const cutoff60m = now - 60 * 60 * 1000;
           const spent60m = this.options.store.sumSettledSpendSince(cutoff60m);
-          if (spent60m + selected.maxAmountUsd > this.options.policy.rolling_60m_spend_cap_usd) {
+          if (
+            spent60m + selected.maxAmountUsd >
+            this.options.policy.rolling_60m_spend_cap_usd
+          ) {
             return {
               allowed: false,
               reason: 'Rolling 60-minute spend cap exceeded',
@@ -315,25 +460,14 @@ export class X402ProxyAdapter {
             }
           }
 
+          this.bindings.set(opId, binding);
           return { allowed: true };
         },
-        ...this.options.handlersBuilder({
-          opId,
-          method: params.method,
-          url: params.url,
-          selectedAccept: selected ?? {
-            scheme: 'exact',
-            network: 'base-sepolia',
-            maxAmountUsd: 0,
-            payTo: '0x0000000000000000000000000000000000000000',
-            asset: '0x0000000000000000000000000000000000000000',
-            quoteIssuedAtMs: now,
-          },
-          payment: params.payment ?? {
-            nonce: '0x00',
-            signature: '',
-          },
-        }),
+        executeEffect: builtHandlers.executeEffect,
+        verifyEffect,
+        verifyResult: builtHandlers.verifyResult,
+        reconcileLookup: builtHandlers.reconcileLookup,
+        recoverResult: builtHandlers.recoverResult,
       },
     );
 
@@ -344,6 +478,8 @@ export class X402ProxyAdapter {
       'X-SettleGate-Valid-Request': rec.valid_request,
       'X-SettleGate-Observed-Effect': rec.observed_effect,
       'X-SettleGate-Usable-Result': rec.usable_result,
+      'X-SettleGate-Mutation-Occurred':
+        rec.mutation_occurred === null ? 'UNKNOWN' : String(rec.mutation_occurred),
       'X-SettleGate-Effect-Attempts': String(rec.effect_attempts),
       'X-SettleGate-Recovery-Attempts': String(rec.result_recovery_attempts),
     };
@@ -360,7 +496,11 @@ export class X402ProxyAdapter {
       return {
         status: 402,
         headers,
-        body: { error: 'PAYMENT_REJECTED', op_id: opId, reason: response.reason },
+        body: {
+          error: 'PAYMENT_REJECTED',
+          op_id: opId,
+          reason: response.reason,
+        },
       };
     }
 
@@ -385,7 +525,9 @@ export class X402ProxyAdapter {
         req.on('end', async () => {
           try {
             const raw = Buffer.concat(chunks).toString('utf8');
-            const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+            const parsed = raw
+              ? (JSON.parse(raw) as Record<string, unknown>)
+              : {};
             const out = await this.handleRequest({
               method: req.method ?? 'POST',
               url: req.url ?? '/',
@@ -406,7 +548,8 @@ export class X402ProxyAdapter {
       this.server.on('error', reject);
       this.server.listen(port, host, () => {
         const addr = this.server?.address();
-        const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+        const actualPort =
+          typeof addr === 'object' && addr ? addr.port : port;
         resolve(actualPort);
       });
     });

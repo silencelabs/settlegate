@@ -20,6 +20,7 @@ export type ReasonCode =
   | 'WORKER_LEASE_EXPIRED'
   | 'PAYLOAD_CONFLICT'
   | 'POLICY_REJECTED'
+  | (string & {})
   | null;
 
 export interface ExecutionRecord {
@@ -30,6 +31,8 @@ export interface ExecutionRecord {
   valid_request: BoundaryState;
   observed_effect: BoundaryState;
   usable_result: BoundaryState;
+  mutation_occurred: boolean | null;
+  observed_spend_usd: number | null;
   effect_attempts: number;
   result_recovery_attempts: number;
   reason_code: ReasonCode;
@@ -58,6 +61,37 @@ export type ClaimOutcome =
   | { kind: 'IN_FLIGHT'; record: ExecutionRecord }
   | { kind: 'INDETERMINATE'; record: ExecutionRecord; reason_code: ReasonCode }
   | { kind: 'CONFLICT'; existing: ExecutionRecord; incoming_hash: string };
+
+interface RawExecutionRow {
+  op_id: string;
+  protocol: 'x402' | 'mcp' | 'core';
+  payload_hash: string;
+  status: ExecutionStatus;
+  valid_request: BoundaryState;
+  observed_effect: BoundaryState;
+  usable_result: BoundaryState;
+  mutation_occurred: number | null;
+  observed_spend_usd: number | null;
+  effect_attempts: number;
+  result_recovery_attempts: number;
+  reason_code: ReasonCode;
+  amount_usd: number;
+  receipt_json: string | null;
+  result_json: string | null;
+  lease_expires_at: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+function hydrateRecord(row: RawExecutionRow): ExecutionRecord {
+  return {
+    ...row,
+    mutation_occurred:
+      row.mutation_occurred === null ? null : Boolean(row.mutation_occurred),
+    observed_spend_usd:
+      row.observed_spend_usd === null ? null : Number(row.observed_spend_usd),
+  };
+}
 
 export function formatBoundaryForCli(state: BoundaryState): string {
   return state === 'NOT_APPLICABLE' ? 'N/A' : state;
@@ -99,6 +133,15 @@ export class SettleGateStore {
     this.migrate();
   }
 
+  private ensureColumn(table: string, column: string, ddl: string): void {
+    const cols = this.db
+      .prepare(`PRAGMA table_info(${table})`)
+      .all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl};`);
+    }
+  }
+
   private migrate(): void {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS execution_records (
@@ -109,6 +152,8 @@ export class SettleGateStore {
         valid_request TEXT NOT NULL,
         observed_effect TEXT NOT NULL,
         usable_result TEXT NOT NULL,
+        mutation_occurred INTEGER,
+        observed_spend_usd REAL,
         effect_attempts INTEGER NOT NULL DEFAULT 0,
         result_recovery_attempts INTEGER NOT NULL DEFAULT 0,
         reason_code TEXT,
@@ -137,9 +182,12 @@ export class SettleGateStore {
       CREATE INDEX IF NOT EXISTS idx_audit_op_id
         ON audit_events (op_id, id);
     `);
+
+    this.ensureColumn('execution_records', 'mutation_occurred', 'INTEGER');
+    this.ensureColumn('execution_records', 'observed_spend_usd', 'REAL');
   }
 
-  private appendAudit(
+  public appendAudit(
     opId: string,
     eventType: string,
     fromStatus: string | null,
@@ -165,7 +213,7 @@ export class SettleGateStore {
       );
   }
 
-  private runImmediate<T>(fn: () => T): T {
+  public runImmediate<T>(fn: () => T): T {
     this.db.exec('BEGIN IMMEDIATE;');
     try {
       const result = fn();
@@ -196,7 +244,7 @@ export class SettleGateStore {
     return this.runImmediate((): ClaimOutcome => {
       const existing = this.db
         .prepare(`SELECT * FROM execution_records WHERE op_id = ?`)
-        .get(params.opId) as unknown as ExecutionRecord | undefined;
+        .get(params.opId) as unknown as RawExecutionRow | undefined;
 
       if (!existing) {
         this.db
@@ -204,10 +252,11 @@ export class SettleGateStore {
             `INSERT INTO execution_records (
               op_id, protocol, payload_hash, status,
               valid_request, observed_effect, usable_result,
+              mutation_occurred, observed_spend_usd,
               effect_attempts, result_recovery_attempts, reason_code,
               amount_usd, receipt_json, result_json, lease_expires_at,
               created_at, updated_at
-            ) VALUES (?, ?, ?, 'IN_FLIGHT', 'PASS', 'NOT_APPLICABLE', 'NOT_APPLICABLE', 0, 0, NULL, ?, NULL, NULL, ?, ?, ?)`,
+            ) VALUES (?, ?, ?, 'IN_FLIGHT', 'PASS', 'NOT_APPLICABLE', 'NOT_APPLICABLE', NULL, NULL, 0, 0, NULL, ?, NULL, NULL, ?, ?, ?)`,
           )
           .run(
             params.opId,
@@ -233,23 +282,25 @@ export class SettleGateStore {
         return { kind: 'ACQUIRED', record: created };
       }
 
-      if (existing.payload_hash !== payloadHash) {
+      const hydrated = hydrateRecord(existing);
+
+      if (hydrated.payload_hash !== payloadHash) {
         this.appendAudit(
           params.opId,
           'PAYLOAD_CONFLICT_409',
-          existing.status,
-          existing.status,
+          hydrated.status,
+          hydrated.status,
           'PAYLOAD_CONFLICT',
-          { expected_hash: existing.payload_hash, actual_hash: payloadHash },
+          { expected_hash: hydrated.payload_hash, actual_hash: payloadHash },
           now,
         );
-        return { kind: 'CONFLICT', existing, incoming_hash: payloadHash };
+        return { kind: 'CONFLICT', existing: hydrated, incoming_hash: payloadHash };
       }
 
       if (
-        existing.status === 'IN_FLIGHT' &&
-        existing.lease_expires_at !== null &&
-        existing.lease_expires_at < now
+        hydrated.status === 'IN_FLIGHT' &&
+        hydrated.lease_expires_at !== null &&
+        hydrated.lease_expires_at < now
       ) {
         this.db
           .prepare(
@@ -269,7 +320,7 @@ export class SettleGateStore {
           'IN_FLIGHT',
           'INDETERMINATE',
           'WORKER_LEASE_EXPIRED',
-          { expired_at: existing.lease_expires_at, observed_at: now },
+          { expired_at: hydrated.lease_expires_at, observed_at: now },
           now,
         );
 
@@ -281,7 +332,7 @@ export class SettleGateStore {
         };
       }
 
-      if (existing.status === 'IN_FLIGHT') {
+      if (hydrated.status === 'IN_FLIGHT') {
         this.appendAudit(
           params.opId,
           'DUPLICATE_IN_FLIGHT',
@@ -291,43 +342,93 @@ export class SettleGateStore {
           null,
           now,
         );
-        return { kind: 'IN_FLIGHT', record: existing };
+        return { kind: 'IN_FLIGHT', record: hydrated };
       }
 
-      if (existing.status === 'INDETERMINATE') {
+      if (hydrated.status === 'INDETERMINATE') {
         this.appendAudit(
           params.opId,
           'DUPLICATE_INDETERMINATE',
           'INDETERMINATE',
           'INDETERMINATE',
-          existing.reason_code,
+          hydrated.reason_code,
           null,
           now,
         );
         return {
           kind: 'INDETERMINATE',
-          record: existing,
-          reason_code: existing.reason_code,
+          record: hydrated,
+          reason_code: hydrated.reason_code,
         };
       }
 
       this.appendAudit(
         params.opId,
         'CACHE_REPLAY',
-        existing.status,
-        existing.status,
+        hydrated.status,
+        hydrated.status,
         null,
         null,
         now,
       );
-      return { kind: 'REPLAY', record: existing };
+      return { kind: 'REPLAY', record: hydrated };
+    });
+  }
+
+  public reserveEffectAttempt(params: {
+    opId: string;
+    now?: number;
+    leaseTtlMs?: number;
+  }): { reserved: boolean; record: ExecutionRecord } {
+    const now = params.now ?? Date.now();
+    const leaseExpiresAt = now + (params.leaseTtlMs ?? this.leaseTtlMs);
+
+    return this.runImmediate(() => {
+      const current = this.getRecord(params.opId);
+      if (!current) {
+        throw new Error(`Missing execution_records row for op_id=${params.opId}`);
+      }
+      if (current.effect_attempts >= 1 || current.observed_effect === 'PASS') {
+        return { reserved: false, record: current };
+      }
+
+      const nextAttempts = current.effect_attempts + 1;
+      this.db
+        .prepare(
+          `UPDATE execution_records
+           SET status = 'IN_FLIGHT',
+               effect_attempts = ?,
+               lease_expires_at = ?,
+               updated_at = ?
+           WHERE op_id = ?
+             AND effect_attempts = 0
+             AND observed_effect != 'PASS'`,
+        )
+        .run(nextAttempts, leaseExpiresAt, now, params.opId);
+
+      const updated = this.getRecord(params.opId)!;
+      if (updated.effect_attempts !== nextAttempts) {
+        return { reserved: false, record: updated };
+      }
+
+      this.appendAudit(
+        params.opId,
+        'EFFECT_ATTEMPT_RESERVED',
+        current.status,
+        'IN_FLIGHT',
+        current.reason_code,
+        { effect_attempts: nextAttempts, lease_expires_at: leaseExpiresAt },
+        now,
+      );
+      return { reserved: true, record: updated };
     });
   }
 
   public getRecord(opId: string): ExecutionRecord | undefined {
-    return this.db
+    const row = this.db
       .prepare(`SELECT * FROM execution_records WHERE op_id = ?`)
-      .get(opId) as unknown as ExecutionRecord | undefined;
+      .get(opId) as unknown as RawExecutionRow | undefined;
+    return row ? hydrateRecord(row) : undefined;
   }
 
   public getAuditEvents(opId: string): AuditEvent[] {
@@ -339,11 +440,21 @@ export class SettleGateStore {
   public sumSettledSpendSince(cutoffMs: number): number {
     const row = this.db
       .prepare(
-        `SELECT COALESCE(SUM(amount_usd), 0) AS total
+        `SELECT COALESCE(SUM(
+           CASE
+             WHEN observed_spend_usd IS NOT NULL THEN observed_spend_usd
+             WHEN observed_effect = 'PASS' AND effect_attempts <= 1 THEN amount_usd
+             WHEN observed_effect = 'FAIL' AND mutation_occurred = 1 AND effect_attempts <= 1 THEN amount_usd
+             ELSE 0
+           END
+         ), 0) AS total
          FROM execution_records
-         WHERE observed_effect = 'PASS'
-           AND effect_attempts <= 1
-           AND updated_at >= ?`,
+         WHERE effect_attempts <= 1
+           AND updated_at >= ?
+           AND (
+             observed_effect = 'PASS'
+             OR (observed_effect = 'FAIL' AND mutation_occurred = 1)
+           )`,
       )
       .get(cutoffMs) as { total: number } | undefined;
     return Number(row?.total) || 0;
