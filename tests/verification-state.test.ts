@@ -17,7 +17,7 @@ test('pending verification cannot replay upstream PASS', async () => {
     const gate = new Promise<void>(r => { release = r; });
     let calls = 0;
     const handlers: ExecutionHandlers = {
-      executeEffect: async () => { calls++; return { observed_effect: 'PASS' }; },
+      executeEffect: async () => { calls++; return { observed_effect: 'PASS', result: { data: 1 } }; },
       verifyEffect: async () => { started(); await gate; return { observed_effect: 'FAIL', mutation_occurred: true, observed_spend_usd: 1 }; },
       verifyResult: () => ({ usable_result: 'PASS' }),
     };

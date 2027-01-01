@@ -44,6 +44,21 @@ export interface ExecutionRecord {
   updated_at: number;
 }
 
+export type ExecutionStatePatch = {
+  status: ExecutionStatus;
+  valid_request: BoundaryState;
+  observed_effect: BoundaryState;
+  usable_result: BoundaryState;
+  mutation_occurred?: boolean | null;
+  observed_spend_usd?: number | null;
+  effect_attempts?: number;
+  result_recovery_attempts?: number;
+  reason_code: ReasonCode;
+  receipt_json?: string | null;
+  result_json?: string | null;
+  lease_expires_at?: number | null;
+};
+
 export interface AuditEvent {
   id: number;
   op_id: string;
@@ -110,6 +125,11 @@ export function canonicalizeJson(value: unknown): string {
     .filter((k) => record[k] !== undefined)
     .map((k) => `${JSON.stringify(k)}:${canonicalizeJson(record[k])}`);
   return `{${entries.join(',')}}`;
+}
+
+export function parseStoredJson(raw: string | null): unknown {
+  if (!raw) return null;
+  try { return JSON.parse(raw); } catch { return raw; }
 }
 
 export function computePayloadHash(payload: unknown): string {
@@ -246,6 +266,92 @@ export class SettleGateStore {
     }
   }
 
+  public persistRecordState(opId: string, patch: ExecutionStatePatch): ExecutionRecord {
+    const now = Date.now();
+    return this.runImmediate(() => {
+      const current = this.getRecord(opId);
+      if (!current) {
+        throw new Error(`Missing execution_records row for op_id=${opId}`);
+      }
+
+      const nextMutation =
+        patch.mutation_occurred !== undefined
+          ? patch.mutation_occurred
+          : current.mutation_occurred;
+      const nextSpend =
+        patch.observed_spend_usd !== undefined
+          ? patch.observed_spend_usd
+          : current.observed_spend_usd;
+      const nextEffectAttempts = patch.effect_attempts ?? current.effect_attempts;
+      const nextRecoveryAttempts =
+        patch.result_recovery_attempts ?? current.result_recovery_attempts;
+      const nextReceipt =
+        patch.receipt_json !== undefined ? patch.receipt_json : current.receipt_json;
+      const nextResult =
+        patch.result_json !== undefined ? patch.result_json : current.result_json;
+      const nextLease =
+        patch.lease_expires_at !== undefined
+          ? patch.lease_expires_at
+          : current.lease_expires_at;
+
+      this.db
+        .prepare(
+          `UPDATE execution_records
+           SET status = ?,
+               valid_request = ?,
+               observed_effect = ?,
+               usable_result = ?,
+               mutation_occurred = ?,
+               observed_spend_usd = ?,
+               effect_attempts = ?,
+               result_recovery_attempts = ?,
+               reason_code = ?,
+               receipt_json = ?,
+               result_json = ?,
+               lease_expires_at = ?,
+               updated_at = ?
+           WHERE op_id = ?`,
+        )
+        .run(
+          patch.status,
+          patch.valid_request,
+          patch.observed_effect,
+          patch.usable_result,
+          nextMutation === null ? null : nextMutation ? 1 : 0,
+          nextSpend,
+          nextEffectAttempts,
+          nextRecoveryAttempts,
+          patch.reason_code,
+          nextReceipt,
+          nextResult,
+          nextLease,
+          now,
+          opId,
+        );
+
+      this.recordObservedEvidence(opId, { receipt: parseStoredJson(nextReceipt), observed_effect: patch.observed_effect, mutation_occurred: nextMutation, observed_spend_usd: nextSpend, reason_code: patch.reason_code }, now);
+      this.appendAudit(
+        opId,
+        'STATE_UPDATED',
+        current.status,
+        patch.status,
+        patch.reason_code,
+        {
+          valid_request: patch.valid_request,
+          observed_effect: patch.observed_effect,
+          usable_result: patch.usable_result,
+          mutation_occurred: nextMutation,
+          observed_spend_usd: nextSpend,
+          effect_attempts: nextEffectAttempts,
+          result_recovery_attempts: nextRecoveryAttempts,
+        },
+        now,
+      );
+
+      return this.getRecord(opId)!;
+    });
+  }
+
   public claimOrInspect(params: {
     opId: string;
     protocol: 'x402' | 'mcp' | 'core';
@@ -273,7 +379,7 @@ export class SettleGateStore {
               effect_attempts, result_recovery_attempts, reason_code,
               amount_usd, receipt_json, result_json, lease_expires_at,
               created_at, updated_at
-            ) VALUES (?, ?, ?, 'IN_FLIGHT', 'PASS', 'NOT_APPLICABLE', 'NOT_APPLICABLE', NULL, NULL, 0, 0, NULL, ?, NULL, NULL, ?, ?, ?)`,
+            ) VALUES (?, ?, ?, 'IN_FLIGHT', 'INDETERMINATE', 'NOT_APPLICABLE', 'NOT_APPLICABLE', NULL, NULL, 0, 0, NULL, ?, NULL, NULL, ?, ?, ?)`,
           )
           .run(
             params.opId,
@@ -301,7 +407,8 @@ export class SettleGateStore {
 
       const hydrated = hydrateRecord(existing);
 
-      if (hydrated.payload_hash !== payloadHash) {
+      if (hydrated.payload_hash !== payloadHash ||
+          hydrated.protocol !== params.protocol || hydrated.amount_usd !== amountUsd) {
         this.appendAudit(
           params.opId,
           'PAYLOAD_CONFLICT_409',
@@ -323,7 +430,7 @@ export class SettleGateStore {
           .prepare(
             `UPDATE execution_records
              SET status = 'INDETERMINATE',
-                 observed_effect = 'INDETERMINATE',
+                 observed_effect = CASE WHEN observed_effect IN ('PASS', 'FAIL') THEN observed_effect ELSE 'INDETERMINATE' END,
                  reason_code = 'WORKER_LEASE_EXPIRED',
                  lease_expires_at = NULL,
                  updated_at = ?
@@ -445,6 +552,8 @@ export class SettleGateStore {
         .prepare(
           `UPDATE execution_records
            SET status = 'IN_FLIGHT',
+               valid_request = 'PASS',
+               observed_effect = 'INDETERMINATE',
                effect_attempts = ?,
                lease_expires_at = ?,
                updated_at = ?

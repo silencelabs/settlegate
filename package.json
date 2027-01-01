@@ -1,7 +1,7 @@
 {
   "name": "settlegate",
   "version": "0.1.0",
-  "description": "Protocol-agnostic safety proxy and idempotency runtime for autonomous agent actions and payments",
+  "description": "Protocol-agnostic execution assurance, idempotency and result recovery for agent actions and payments",
   "type": "module",
   "main": "dist/src/cli.js",
   "bin": {
@@ -16,10 +16,13 @@
     "test": "node --test dist/tests/*.test.js",
     "start": "node dist/src/cli.js start",
     "demo:x402": "node dist/examples/x402-recovery/demo.js",
-    "demo:mcp": "node dist/examples/mcp-recovery/demo.js"
+    "demo:mcp": "node dist/examples/mcp-recovery/demo.js",
+    "demo:base-sepolia": "node dist/examples/base-sepolia/live.js",
+    "demo:base-sepolia-standard": "node dist/examples/base-sepolia/standard-live.js"
   },
   "dependencies": {
     "@coinbase/cdp-sdk": "^1.65.0",
+    "badge-maker": "^6.0.0",
     "dotenv": "^18.0.10",
     "viem": "2.58.16",
     "yaml": "^2.6.0"

@@ -63,7 +63,7 @@ export function createSchemaVerifier(options: SchemaVerifierOptions) {
 
     if (candidate === null || candidate === undefined) {
       return {
-        usable_result: 'FAIL',
+        usable_result: 'INDETERMINATE',
         reason: 'Result payload is null or undefined',
       };
     }

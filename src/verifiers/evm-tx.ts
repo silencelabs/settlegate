@@ -14,8 +14,24 @@ const EIP3009_ABI = parseAbi([
   'function authorizationState(address authorizer, bytes32 nonce) view returns (bool)',
 ]);
 
+export type EvmVerifierClient = Pick<
+  PublicClient,
+  | 'getChainId'
+  | 'getBlockNumber'
+  | 'getTransactionReceipt'
+  | 'getLogs'
+  | 'readContract'
+> & {
+  getBlock(args: {
+    blockTag: 'finalized';
+  }): Promise<{
+    number: bigint | null;
+    timestamp: bigint;
+  }>;
+};
+
 export interface EvmSettlementVerifierOptions {
-  client: PublicClient;
+  client: EvmVerifierClient;
   expectedChainId: number;
   requiredConfirmations: number;
   lookbackBlocks?: bigint;

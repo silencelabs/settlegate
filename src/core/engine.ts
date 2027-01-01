@@ -1,8 +1,9 @@
+import { computePayloadHash, parseStoredJson as safeJsonParse } from './store.js';
 import type {
   AuditEvent,
   BoundaryState,
   ExecutionRecord,
-  ExecutionStatus,
+  ExecutionStatePatch,
   ReasonCode,
   SettleGateStore,
 } from './store.js';
@@ -45,7 +46,7 @@ export type VerifyEffectFn = (
 ) => Promise<EffectVerificationOutcome> | EffectVerificationOutcome;
 
 export interface SchemaVerificationResult {
-  usable_result: 'PASS' | 'FAIL';
+  usable_result: 'PASS' | 'FAIL' | 'INDETERMINATE';
   reason?: string;
 }
 
@@ -65,6 +66,7 @@ export interface EngineConfig {
     backoff_ms: number;
   };
   max_result_recovery_attempts?: number;
+  result_blocking?: boolean;
 }
 
 export interface ExecutionHandlers {
@@ -143,15 +145,6 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function safeJsonParse(raw: string | null): unknown {
-  if (!raw) return null;
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return raw;
-  }
-}
-
 export class ExecutionEngine {
   private readonly store: SettleGateStore;
   private readonly config: EngineConfig;
@@ -161,109 +154,38 @@ export class ExecutionEngine {
     this.config = config;
   }
 
-  private persistRecordState(
-    opId: string,
-    patch: {
-      status: ExecutionStatus;
-      valid_request: BoundaryState;
-      observed_effect: BoundaryState;
-      usable_result: BoundaryState;
-      mutation_occurred?: boolean | null;
-      observed_spend_usd?: number | null;
-      effect_attempts?: number;
-      result_recovery_attempts?: number;
-      reason_code: ReasonCode;
-      receipt_json?: string | null;
-      result_json?: string | null;
-      lease_expires_at?: number | null;
-    },
-    now = Date.now(),
-  ): ExecutionRecord {
-    const current = this.store.getRecord(opId);
-    if (!current) {
-      throw new Error(`Missing execution_records row for op_id=${opId}`);
-    }
-
-    const nextMutation =
-      patch.mutation_occurred !== undefined
-        ? patch.mutation_occurred
-        : current.mutation_occurred;
-    const nextSpend =
-      patch.observed_spend_usd !== undefined
-        ? patch.observed_spend_usd
-        : current.observed_spend_usd;
-    const nextEffectAttempts = patch.effect_attempts ?? current.effect_attempts;
-    const nextRecoveryAttempts =
-      patch.result_recovery_attempts ?? current.result_recovery_attempts;
-    const nextReceipt =
-      patch.receipt_json !== undefined ? patch.receipt_json : current.receipt_json;
-    const nextResult =
-      patch.result_json !== undefined ? patch.result_json : current.result_json;
-    const nextLease =
-      patch.lease_expires_at !== undefined
-        ? patch.lease_expires_at
-        : current.lease_expires_at;
-
-    return this.store.runImmediate(() => {
-    this.store.db
-      .prepare(
-        `UPDATE execution_records
-         SET status = ?,
-             valid_request = ?,
-             observed_effect = ?,
-             usable_result = ?,
-             mutation_occurred = ?,
-             observed_spend_usd = ?,
-             effect_attempts = ?,
-             result_recovery_attempts = ?,
-             reason_code = ?,
-             receipt_json = ?,
-             result_json = ?,
-             lease_expires_at = ?,
-             updated_at = ?
-         WHERE op_id = ?`,
-      )
-      .run(
-        patch.status,
-        patch.valid_request,
-        patch.observed_effect,
-        patch.usable_result,
-        nextMutation === null ? null : nextMutation ? 1 : 0,
-        nextSpend,
-        nextEffectAttempts,
-        nextRecoveryAttempts,
-        patch.reason_code,
-        nextReceipt,
-        nextResult,
-        nextLease,
-        now,
-        opId,
-      );
-
-    this.store.recordObservedEvidence(opId, { receipt: safeJsonParse(nextReceipt), observed_effect: patch.observed_effect, mutation_occurred: nextMutation, observed_spend_usd: nextSpend, reason_code: patch.reason_code }, now);
-    this.store.appendAudit(
-      opId,
-      'STATE_UPDATED',
-      current.status,
-      patch.status,
-      patch.reason_code,
-      {
-        valid_request: patch.valid_request,
-        observed_effect: patch.observed_effect,
-        usable_result: patch.usable_result,
-        mutation_occurred: nextMutation,
-        observed_spend_usd: nextSpend,
-        effect_attempts: nextEffectAttempts,
-        result_recovery_attempts: nextRecoveryAttempts,
-      },
-      now,
-    );
-
-    return this.store.getRecord(opId)!;
-    });
+  // The store owns SQL transactions; the engine owns state-transition decisions.
+  private persistRecordState(opId: string, patch: ExecutionStatePatch, _requestTime?: number): ExecutionRecord {
+    return this.store.persistRecordState(opId, patch);
   }
 
+  private readonly active = new Set<string>();
+
   public async execute(
+    req: ExecuteRequest, handlers: ExecutionHandlers,
+  ): Promise<EngineResponse> {
+    if (this.active.has(req.opId)) {
+      const record = this.store.getRecord(req.opId);
+      if (!record) throw new Error("Missing active operation");
+      if (record.payload_hash !== computePayloadHash(req.payload) || record.protocol !== req.protocol || record.amount_usd !== (req.amountUsd ?? 0)) return { kind: "CONFLICT_409", http_status: 409, op_id: req.opId, message: "Payload conflict", record };
+      this.store.appendAudit(req.opId, "DUPLICATE_IN_FLIGHT", record.status, record.status, null, null, Date.now());
+      return { kind: "INDETERMINATE", http_status: 202, op_id: req.opId, replayed: true, record, receipt: null, result: null };
+    }
+    this.active.add(req.opId);
+    try {
+      const response = await this.executeInternal(req, handlers);
+      // Keep the stored evidence available for reconciliation, but do not deliver
+      // an unverified result when the configured delivery policy is blocking.
+      if ('result' in response && this.config.result_blocking !== false &&
+          (response.record.usable_result === 'INDETERMINATE' || response.record.usable_result === 'FAIL')) {
+        return { ...response, result: null };
+      }
+      return response;
+    }
+    finally { this.active.delete(req.opId); }
+  }
+
+  private async executeInternal(
     req: ExecuteRequest,
     handlers: ExecutionHandlers,
   ): Promise<EngineResponse> {
@@ -283,7 +205,7 @@ export class ExecutionEngine {
         kind: 'CONFLICT_409',
         http_status: 409,
         op_id: req.opId,
-        message: 'op_id reused with a different canonical payload hash',
+        message: 'op_id reused with a different protocol, amount or canonical payload',
         record: claim.existing,
       };
     }
@@ -303,8 +225,8 @@ export class ExecutionEngine {
         op_id: req.opId,
         replayed: true,
         record: claim.record,
-        receipt: safeJsonParse(claim.record.receipt_json),
-        result: safeJsonParse(claim.record.result_json),
+        receipt: null,
+        result: null,
       };
     }
 
@@ -394,17 +316,17 @@ export class ExecutionEngine {
     const stagedRecord = this.persistRecordState(
       req.opId,
       {
-        status: handlers.verifyEffect ? 'IN_FLIGHT' : observedEffect === 'INDETERMINATE' ? 'INDETERMINATE' : 'COMPLETED',
+        status: 'IN_FLIGHT',
         valid_request: 'PASS',
         observed_effect: handlers.verifyEffect ? 'INDETERMINATE' : observedEffect,
-        usable_result: 'NOT_APPLICABLE',
+        usable_result: handlers.verifyResult ? 'INDETERMINATE' : 'NOT_APPLICABLE',
         mutation_occurred: handlers.verifyEffect ? null : mutationOccurred,
         observed_spend_usd: handlers.verifyEffect ? null : observedSpendUsd,
         effect_attempts: reservedAttempts,
         reason_code: reasonCode,
         receipt_json: receiptJson,
         result_json: resultJson,
-        lease_expires_at: handlers.verifyEffect ? reservation.record.lease_expires_at : null,
+        lease_expires_at: reservation.record.lease_expires_at,
       },
       now,
     );
@@ -440,7 +362,7 @@ export class ExecutionEngine {
         req.opId,
         'EFFECT_VERIFIED',
         stagedRecord.status,
-        observedEffect === 'INDETERMINATE' ? 'INDETERMINATE' : 'COMPLETED',
+        'IN_FLIGHT',
         reasonCode,
         {
           phase: 'post_effect',
@@ -449,7 +371,7 @@ export class ExecutionEngine {
           observed_spend_usd: observedSpendUsd,
           details: verified.details ?? null,
         },
-        now,
+        Date.now(),
       );
     }
 
@@ -460,7 +382,7 @@ export class ExecutionEngine {
           status: 'INDETERMINATE',
           valid_request: 'PASS',
           observed_effect: 'INDETERMINATE',
-          usable_result: 'NOT_APPLICABLE',
+          usable_result: handlers.verifyResult ? 'INDETERMINATE' : 'NOT_APPLICABLE',
           mutation_occurred: mutationOccurred,
           observed_spend_usd: observedSpendUsd,
           effect_attempts: reservedAttempts,
@@ -471,24 +393,25 @@ export class ExecutionEngine {
         },
         now,
       );
-      return this.handleIndeterminateQuarantine(quarantined, handlers, now);
+      const reconciled = await this.handleIndeterminateQuarantine(quarantined, handlers, now);
+      return "replayed" in reconciled ? { ...reconciled, replayed: false, kind: reconciled.kind === "REPLAYED" ? "RECONCILED" : reconciled.kind } : reconciled;
     }
 
     if (observedEffect === 'FAIL') {
       let failed = this.persistRecordState(
         req.opId,
         {
-          status: 'COMPLETED',
+          status: handlers.verifyResult ? 'IN_FLIGHT' : 'COMPLETED',
           valid_request: 'PASS',
           observed_effect: 'FAIL',
-          usable_result: 'NOT_APPLICABLE',
+          usable_result: handlers.verifyResult ? 'INDETERMINATE' : 'NOT_APPLICABLE',
           mutation_occurred: mutationOccurred,
           observed_spend_usd: observedSpendUsd,
           effect_attempts: reservedAttempts,
           reason_code: reasonCode ?? 'AMBIGUOUS_RESPONSE',
           receipt_json: receiptJson,
           result_json: resultJson,
-          lease_expires_at: null,
+          lease_expires_at: handlers.verifyResult ? Date.now() + 30_000 : null,
         },
         now,
       );
@@ -507,17 +430,17 @@ export class ExecutionEngine {
     const settled = this.persistRecordState(
       req.opId,
       {
-        status: 'COMPLETED',
+        status: handlers.verifyResult ? 'IN_FLIGHT' : 'COMPLETED',
         valid_request: 'PASS',
         observed_effect: 'PASS',
-        usable_result: 'NOT_APPLICABLE',
+        usable_result: handlers.verifyResult ? 'INDETERMINATE' : 'NOT_APPLICABLE',
         mutation_occurred: mutationOccurred ?? true,
         observed_spend_usd: observedSpendUsd,
         effect_attempts: reservedAttempts,
         reason_code: reasonCode,
         receipt_json: receiptJson,
         result_json: resultJson,
-        lease_expires_at: null,
+        lease_expires_at: handlers.verifyResult ? Date.now() + 30_000 : null,
       },
       now,
     );
@@ -535,6 +458,11 @@ export class ExecutionEngine {
     handlers: ExecutionHandlers,
     now: number,
   ): Promise<EngineResponse> {
+    if (record.observed_effect === "PASS") return this.verifyAndOptionallyRecover(record, handlers, true, now);
+    if (record.observed_effect === "FAIL") {
+      const checked = await this.checkResultOnly(record, handlers, now);
+      return { kind: "RECONCILED", http_status: 200, op_id: record.op_id, replayed: true, record: checked, receipt: safeJsonParse(checked.receipt_json), result: safeJsonParse(checked.result_json) };
+    }
     const hasVerifier = Boolean(handlers.verifyEffect);
     const hasLookup = Boolean(handlers.reconcileLookup);
 
@@ -545,7 +473,7 @@ export class ExecutionEngine {
           status: 'INDETERMINATE',
           valid_request: record.valid_request,
           observed_effect: 'INDETERMINATE',
-          usable_result: 'NOT_APPLICABLE',
+          usable_result: handlers.verifyResult ? 'INDETERMINATE' : 'NOT_APPLICABLE',
           mutation_occurred: record.mutation_occurred,
           observed_spend_usd: record.observed_spend_usd,
           reason_code: record.reason_code ?? 'NO_VERIFIER_CONFIGURED',
@@ -596,16 +524,16 @@ export class ExecutionEngine {
           const reconciled = this.persistRecordState(
             record.op_id,
             {
-              status: 'COMPLETED',
+              status: handlers.verifyResult ? 'IN_FLIGHT' : 'COMPLETED',
               valid_request: 'PASS',
               observed_effect: 'PASS',
-              usable_result: 'NOT_APPLICABLE',
+              usable_result: handlers.verifyResult ? 'INDETERMINATE' : 'NOT_APPLICABLE',
               mutation_occurred: verified.mutation_occurred,
               observed_spend_usd: nextSpend,
               reason_code: verified.reason_code ?? null,
               receipt_json: nextReceiptJson,
               result_json: nextResultJson,
-              lease_expires_at: null,
+              lease_expires_at: handlers.verifyResult ? Date.now() + 30_000 : null,
             },
             now,
           );
@@ -616,16 +544,16 @@ export class ExecutionEngine {
           let failed = this.persistRecordState(
             record.op_id,
             {
-              status: 'COMPLETED',
+              status: handlers.verifyResult ? 'IN_FLIGHT' : 'COMPLETED',
               valid_request: 'PASS',
               observed_effect: 'FAIL',
-              usable_result: 'NOT_APPLICABLE',
+              usable_result: handlers.verifyResult ? 'INDETERMINATE' : 'NOT_APPLICABLE',
               mutation_occurred: verified.mutation_occurred,
               observed_spend_usd: nextSpend,
               reason_code: verified.reason_code ?? 'UNCONFIRMED_SETTLEMENT',
               receipt_json: nextReceiptJson,
               result_json: nextResultJson,
-              lease_expires_at: null,
+              lease_expires_at: handlers.verifyResult ? Date.now() + 30_000 : null,
             },
             now,
           );
@@ -647,7 +575,7 @@ export class ExecutionEngine {
             status: 'INDETERMINATE',
             valid_request: current.valid_request,
             observed_effect: 'INDETERMINATE',
-            usable_result: 'NOT_APPLICABLE',
+            usable_result: handlers.verifyResult ? 'INDETERMINATE' : 'NOT_APPLICABLE',
             mutation_occurred: verified.mutation_occurred,
             observed_spend_usd: nextSpend,
             reason_code:
@@ -671,10 +599,10 @@ export class ExecutionEngine {
           const reconciled = this.persistRecordState(
             record.op_id,
             {
-              status: 'COMPLETED',
+              status: handlers.verifyResult ? 'IN_FLIGHT' : 'COMPLETED',
               valid_request: 'PASS',
               observed_effect: 'PASS',
-              usable_result: 'NOT_APPLICABLE',
+              usable_result: handlers.verifyResult ? 'INDETERMINATE' : 'NOT_APPLICABLE',
               mutation_occurred: lookup.mutation_occurred ?? true,
               observed_spend_usd:
                 lookup.observed_spend_usd !== undefined
@@ -689,7 +617,7 @@ export class ExecutionEngine {
                 lookup.result !== undefined
                   ? JSON.stringify(lookup.result)
                   : current.result_json,
-              lease_expires_at: null,
+              lease_expires_at: handlers.verifyResult ? Date.now() + 30_000 : null,
             },
             now,
           );
@@ -700,10 +628,10 @@ export class ExecutionEngine {
           let failed = this.persistRecordState(
             record.op_id,
             {
-              status: 'COMPLETED',
+              status: handlers.verifyResult ? 'IN_FLIGHT' : 'COMPLETED',
               valid_request: 'PASS',
               observed_effect: 'FAIL',
-              usable_result: 'NOT_APPLICABLE',
+              usable_result: handlers.verifyResult ? 'INDETERMINATE' : 'NOT_APPLICABLE',
               mutation_occurred: lookup.mutation_occurred ?? false,
               observed_spend_usd:
                 lookup.observed_spend_usd !== undefined
@@ -714,7 +642,7 @@ export class ExecutionEngine {
                 lookup.receipt !== undefined
                   ? JSON.stringify(lookup.receipt)
                   : current.receipt_json,
-              lease_expires_at: null,
+              lease_expires_at: handlers.verifyResult ? Date.now() + 30_000 : null,
             },
             now,
           );
@@ -736,7 +664,7 @@ export class ExecutionEngine {
             status: 'INDETERMINATE',
             valid_request: current.valid_request,
             observed_effect: 'INDETERMINATE',
-            usable_result: 'NOT_APPLICABLE',
+            usable_result: handlers.verifyResult ? 'INDETERMINATE' : 'NOT_APPLICABLE',
             mutation_occurred:
               lookup.mutation_occurred !== undefined
                 ? lookup.mutation_occurred
@@ -772,11 +700,17 @@ export class ExecutionEngine {
     };
   }
 
+  private async safeResultCheck(handlers: ExecutionHandlers, input: { opId: string; result: unknown; receipt: unknown }): Promise<SchemaVerificationResult> {
+    if (input.result === null || input.result === undefined) return { usable_result: 'INDETERMINATE', reason: 'Result not observed' };
+    try { return await handlers.verifyResult!(input); }
+    catch { return { usable_result: 'INDETERMINATE', reason: 'Result verifier unavailable' }; }
+  }
+
   private async checkResultOnly(record: ExecutionRecord, handlers: ExecutionHandlers, now: number): Promise<ExecutionRecord> {
     if (!handlers.verifyResult) return record;
     try {
-      const check = await handlers.verifyResult({ opId: record.op_id, result: safeJsonParse(record.result_json), receipt: safeJsonParse(record.receipt_json) });
-      return this.persistRecordState(record.op_id, { ...record, usable_result: check.usable_result }, now);
+      const check = await this.safeResultCheck(handlers, { opId: record.op_id, result: safeJsonParse(record.result_json), receipt: safeJsonParse(record.receipt_json) });
+      return this.persistRecordState(record.op_id, { ...record, status: record.observed_effect === "INDETERMINATE" || check.usable_result !== "PASS" ? "INDETERMINATE" : "COMPLETED", lease_expires_at: null, usable_result: check.usable_result }, now);
     } catch { return record; }
   }
 
@@ -817,9 +751,16 @@ export class ExecutionEngine {
     now: number,
   ): Promise<EngineResponse> {
     const receipt = safeJsonParse(record.receipt_json);
+    if (record.status === "COMPLETED" && record.usable_result === "PASS") return { kind: "REPLAYED", http_status: 200, op_id: record.op_id, replayed: true, record, receipt, result: safeJsonParse(record.result_json) };
     let result = safeJsonParse(record.result_json);
 
     if (!handlers.verifyResult) {
+      // A caller cannot bypass a previously required result check by omitting it.
+      if (this.config.result_blocking !== false &&
+          (record.usable_result === 'INDETERMINATE' || record.usable_result === 'FAIL')) {
+        return { kind: 'INDETERMINATE', http_status: 202, op_id: record.op_id,
+          replayed: wasReplayedOrReconciled, record, receipt, result: null };
+      }
       return {
         kind: wasReplayedOrReconciled ? 'REPLAYED' : 'EXECUTED',
         http_status: 200,
@@ -831,7 +772,7 @@ export class ExecutionEngine {
       };
     }
 
-    let check = await handlers.verifyResult({
+    let check = await this.safeResultCheck(handlers, {
       opId: record.op_id,
       result,
       receipt,
@@ -840,25 +781,25 @@ export class ExecutionEngine {
     let current = record;
     const maxRecovery = this.config.max_result_recovery_attempts ?? 2;
 
-    if (check.usable_result === 'FAIL' && handlers.recoverResult) {
+    if (check.usable_result !== 'PASS' && handlers.recoverResult) {
       while (
-        check.usable_result === 'FAIL' &&
         current.result_recovery_attempts < maxRecovery
       ) {
         const nextRecoveryAttempt = current.result_recovery_attempts + 1;
+        current = this.persistRecordState(record.op_id, { ...current, status: "IN_FLIGHT", result_recovery_attempts: nextRecoveryAttempt, lease_expires_at: Date.now() + 30_000 }, now);
         const recovered = await handlers.recoverResult({
           opId: record.op_id,
           attempt: nextRecoveryAttempt,
           record: current,
-        });
+        }).catch(() => ({ ok: false } as { ok: boolean; result?: unknown; receipt?: unknown }));
 
         current = this.persistRecordState(
           record.op_id,
           {
-            status: 'COMPLETED',
+            status: 'IN_FLIGHT',
             valid_request: 'PASS',
             observed_effect: current.observed_effect,
-            usable_result: 'FAIL',
+            usable_result: 'INDETERMINATE',
             mutation_occurred: current.mutation_occurred,
             observed_spend_usd: current.observed_spend_usd,
             effect_attempts: current.effect_attempts,
@@ -872,13 +813,13 @@ export class ExecutionEngine {
               recovered.result !== undefined
                 ? JSON.stringify(recovered.result)
                 : current.result_json,
-            lease_expires_at: null,
+            lease_expires_at: Date.now() + 30_000,
           },
           now,
         );
 
         result = safeJsonParse(current.result_json);
-        check = await handlers.verifyResult({
+        check = await this.safeResultCheck(handlers, {
           opId: record.op_id,
           result,
           receipt: safeJsonParse(current.receipt_json),
@@ -905,7 +846,7 @@ export class ExecutionEngine {
             kind: 'RECOVERED',
             http_status: 200,
             op_id: record.op_id,
-            replayed: true,
+            replayed: wasReplayedOrReconciled,
             record: current,
             receipt: safeJsonParse(current.receipt_json),
             result,
@@ -917,7 +858,7 @@ export class ExecutionEngine {
     current = this.persistRecordState(
       record.op_id,
       {
-        status: 'COMPLETED',
+        status: check.usable_result === 'PASS' || this.config.result_blocking === false ? 'COMPLETED' : 'INDETERMINATE',
         valid_request: 'PASS',
         observed_effect: current.observed_effect,
         usable_result: check.usable_result,
@@ -932,12 +873,12 @@ export class ExecutionEngine {
     );
 
     return {
-      kind: wasReplayedOrReconciled ? 'REPLAYED' : 'EXECUTED',
-      http_status: 200,
+      kind: check.usable_result !== 'PASS' && this.config.result_blocking !== false ? 'INDETERMINATE' : wasReplayedOrReconciled ? 'REPLAYED' : 'EXECUTED',
+      http_status: check.usable_result !== 'PASS' && this.config.result_blocking !== false ? 202 : 200,
       op_id: record.op_id,
       replayed: wasReplayedOrReconciled,
       record: current,
-      receipt,
+      receipt: safeJsonParse(current.receipt_json),
       result,
     };
   }

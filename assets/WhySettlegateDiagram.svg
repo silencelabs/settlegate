@@ -1,0 +1,117 @@
+
+<svg xmlns="http://www.w3.org/2000/svg"
+     viewBox="0 0 653.6 270"
+     width="653.6"
+     height="270">
+
+  <defs>
+    <marker id="arrow"
+            refX="9.45" refY="3.4"
+            markerWidth="10.8" markerHeight="6.8"
+            markerUnits="userSpaceOnUse"
+            orient="auto-start-reverse">
+      <path d="M 0 0 L 10.8 3.4 L 0 6.8 Z"
+            fill="#80868b"/>
+    </marker>
+  </defs>
+
+  <!-- Connectors -->
+  <g fill="none" stroke="#80868b"
+     stroke-width="1.5"
+     stroke-linecap="round"
+     stroke-linejoin="round">
+
+    <line x1="108.5" y1="47"
+          x2="132.65" y2="47"
+          marker-end="url(#arrow)"/>
+
+    <line x1="189.25" y1="69"
+          x2="197.75" y2="69"/>
+
+    <line x1="355" y1="69"
+          x2="379.15" y2="69"
+          marker-end="url(#arrow)"/>
+
+    <line x1="189.25" y1="91"
+          x2="197.75" y2="91"/>
+
+    <line x1="355" y1="91"
+          x2="379.15" y2="91"
+          marker-end="url(#arrow)"/>
+
+    <line x1="108.5" y1="157"
+          x2="143.15" y2="157"
+          marker-end="url(#arrow)"/>
+
+    <line x1="310.5" y1="157"
+          x2="345.15" y2="157"
+          marker-end="url(#arrow)"/>
+
+    <line x1="214.75" y1="201"
+          x2="223.25" y2="201"/>
+
+    <line x1="214.75" y1="223"
+          x2="223.25" y2="223"/>
+
+    <line x1="214.75" y1="245"
+          x2="223.25" y2="245"/>
+
+    <line x1="189.25" y1="69"
+          x2="189.25" y2="91"/>
+
+    <line x1="214.75" y1="167"
+          x2="214.75" y2="245"/>
+  </g>
+
+  <!-- SettleGate Proxy box -->
+  <rect x="144.5" y="147"
+        width="166" height="20"
+        rx="3" ry="3"
+        fill="#1f1f1f"
+        stroke="#8e918f"
+        stroke-width="1.5"/>
+
+  <!-- White proxy text -->
+  <text x="227.5" y="157"
+        fill="#ffffff"
+        font-family="monospace"
+        font-size="13"
+        font-weight="500"
+        dominant-baseline="central"
+        text-anchor="middle">SettleGate Proxy</text>
+
+  <!-- All other text: pure black -->
+  <g font-family="monospace"
+     font-size="12"
+     font-weight="500"
+     dominant-baseline="central"
+     text-anchor="start">
+
+    <text x="15" y="25" fill="#000000">Without SettleGate:</text>
+
+    <text x="32" y="47" fill="#000000">AI Agent</text>
+
+    <text x="142.5" y="47" fill="#000000">Upstream / Payment API</text>
+
+    <text x="210.5" y="69" fill="#000000">Connection drops</text>
+
+    <text x="389" y="69" fill="#000000">Retry? Risk double payment.</text>
+
+    <text x="210.5" y="91" fill="#000000">Returns 200 OK</text>
+
+    <text x="389" y="91" fill="#000000">Trust it? Risk unreceived funds.</text>
+
+    <text x="15" y="135" fill="#000000">With SettleGate:</text>
+
+    <text x="32" y="157" fill="#000000">AI Agent</text>
+
+    <text x="355" y="157" fill="#000000">Upstream / Payment API</text>
+
+    <text x="236" y="201" fill="#000000">1. Records intent &amp; request</text>
+
+    <text x="236" y="223" fill="#000000">2. Checks independent evidence (on-chain / state)</text>
+
+    <text x="236" y="245" fill="#000000">3. Recovers verified result OR stops safely</text>
+
+  </g>
+</svg>

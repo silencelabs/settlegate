@@ -16,6 +16,7 @@ import {
 } from '../core/store.js';
 import {
   verifyEvmSettlement,
+  EvmVerifierClient,
   type EvmSettlementVerifierOptions,
 } from '../verifiers/evm-tx.js';
 
@@ -78,7 +79,7 @@ export interface X402AdapterOptions {
   policy: X402PolicyConfig;
   upstreamUrl: string;
   evmVerifier?: {
-    client: PublicClient;
+    client: EvmVerifierClient;
     expectedChainId: number;
     requiredConfirmations: number;
     lookbackBlocks?: bigint;
@@ -96,7 +97,7 @@ export interface X402AdapterOptions {
   }) => ExecutionHandlers;
 }
 
-const EIP3009_TYPES = {
+export const EIP3009_TYPES = {
   TransferWithAuthorization: [
     { name: 'from', type: 'address' },
     { name: 'to', type: 'address' },
@@ -165,7 +166,7 @@ export async function verifyX402Signature(params: {
     return { ok: false, reason: 'Signature payload binding mismatch' };
   }
 
-  if (!params.payment.signature || params.payment.signature.trim().length === 0) {
+  if (typeof params.payment.signature !== 'string' || params.payment.signature.trim().length === 0) {
     return { ok: false, reason: 'Missing payment signature' };
   }
 
@@ -187,23 +188,28 @@ export async function verifyX402Signature(params: {
         reason: 'Missing EIP-712 domain for EIP-3009 verification',
       };
     }
-    const valid = await verifyTypedData({
-      address: params.payment.from,
-      domain: params.accept.eip712Domain,
-      types: EIP3009_TYPES,
-      primaryType: 'TransferWithAuthorization',
-      message: {
-        from: params.payment.from,
-        to: params.payment.to,
-        value: BigInt(params.payment.value),
-        validAfter: BigInt(params.payment.validAfter ?? 0),
-        validBefore: BigInt(
-          params.payment.validBefore ?? Math.floor((params.now ?? Date.now()) / 1000) + 300,
-        ),
-        nonce: params.payment.nonce as Hex,
-      },
-      signature: params.payment.signature as Hex,
-    });
+    let valid = false;
+    try {
+      valid = await verifyTypedData({
+        address: params.payment.from,
+        domain: params.accept.eip712Domain,
+        types: EIP3009_TYPES,
+        primaryType: 'TransferWithAuthorization',
+        message: {
+          from: params.payment.from,
+          to: params.payment.to,
+          value: BigInt(params.payment.value),
+          validAfter: BigInt(params.payment.validAfter ?? 0),
+          validBefore: BigInt(
+            params.payment.validBefore ?? Math.floor((params.now ?? Date.now()) / 1000) + 300,
+          ),
+          nonce: params.payment.nonce as Hex,
+        },
+        signature: params.payment.signature as Hex,
+      });
+    } catch {
+      return { ok: false, reason: 'Malformed EIP-3009 authorization' };
+    }
     if (!valid) {
       return { ok: false, reason: 'EIP-3009 signature verification failed' };
     }
@@ -265,8 +271,52 @@ export class X402ProxyAdapter {
       params.payment?.acceptedIndex,
     );
     const amountUsd = selected?.maxAmountUsd ?? 0;
+    if (selected && (!Number.isFinite(amountUsd) || amountUsd < 0 ||
+        !Number.isFinite(selected.quoteIssuedAtMs))) {
+      return { status: 400, headers: { 'Content-Type': 'application/json' },
+        body: { error: 'INVALID_PAYMENT_QUOTE', op_id: opId } };
+    }
     const decimals = this.options.evmVerifier?.tokenDecimals ?? 6;
-    const expectedAmountRaw = BigInt(Math.round((Number.isFinite(amountUsd) && amountUsd >= 0 ? amountUsd : 0) * 10 ** decimals));
+    const rawAmount = Math.round(amountUsd * 10 ** decimals);
+    if (!Number.isSafeInteger(rawAmount)) {
+      return { status: 400, headers: { 'Content-Type': 'application/json' },
+        body: { error: 'INVALID_PAYMENT_AMOUNT', op_id: opId } };
+    }
+    const expectedAmountRaw = BigInt(rawAmount);
+
+    const bindingDigest = computePayloadHash({ opId, method: params.method.toUpperCase(),
+      url: params.url, body: params.body ?? null, amountUsd });
+    const rejectAuthorization = (reason: string) => ({ status: 402,
+      headers: { 'Content-Type': 'application/json' }, body: { error: 'PAYMENT_REJECTED', op_id: opId, reason } });
+
+    // An independent verifier needs the same immutable authorization on every
+    // request, including replay. Time-based validity is checked only for new effects.
+    if (this.options.evmVerifier) {
+      const payment = params.payment;
+      const domain = selected?.eip712Domain;
+      let matches = false;
+      try {
+        matches = Boolean(selected && payment?.from && payment.to && payment.value && domain &&
+          /^0x[0-9a-f]{64}$/i.test(payment.nonce) &&
+          payment.to.toLowerCase() === selected.payTo.toLowerCase() &&
+          BigInt(payment.value) === expectedAmountRaw &&
+          domain.chainId === this.options.evmVerifier.expectedChainId &&
+          domain.verifyingContract.toLowerCase() === selected.asset.toLowerCase() &&
+          selected.network === `eip155:${domain.chainId}` &&
+          Number.isSafeInteger(payment.validAfter) && Number.isSafeInteger(payment.validBefore) &&
+          this.options.policy.signature_mode === 'eip3009' && this.options.policy.require_signature_binding);
+      } catch { /* malformed authorization */ }
+      if (!matches) return rejectAuthorization('Payment does not match required authorization');
+    }
+    const authenticateEip3009 = this.options.policy.require_signature_binding &&
+      this.options.policy.signature_mode === 'eip3009';
+    if (authenticateEip3009) {
+      if (!selected || !params.payment) return rejectAuthorization('Missing payment authorization');
+      const check = await verifyX402Signature({ mode: 'eip3009', accept: selected,
+        payment: params.payment, expectedBindingDigest: bindingDigest, now,
+        seenNonces: new Set(), seenBindings: new Map() });
+      if (!check.ok) return rejectAuthorization(check.reason ?? 'Invalid payment signature');
+    }
 
     const binding: X402EvidenceBinding = {
       opId,
@@ -301,6 +351,12 @@ export class X402ProxyAdapter {
       network: selected?.network ?? null,
       payTo: selected?.payTo ?? null,
       ...(this.options.evmVerifier ? { evidence: { ...binding, expectedAmountRaw: expectedAmountRaw.toString() } } : {}),
+      // The legacy signed (non-EVM) transport must also distinguish authorizations.
+      ...(authenticateEip3009 && !this.options.evmVerifier ? { authorization: {
+        from: params.payment?.from, to: params.payment?.to, value: params.payment?.value,
+        nonce: params.payment?.nonce, validAfter: params.payment?.validAfter,
+        validBefore: params.payment?.validBefore, domain: selected?.eip712Domain,
+      } } : {}),
     };
 
     const builtHandlers = this.options.handlersBuilder({
@@ -420,26 +476,13 @@ export class X402ProxyAdapter {
             };
           }
 
-          if (this.options.evmVerifier) {
-            const payment = params.payment;
-            const domain = selected.eip712Domain;
-            let valid = false;
-            try {
-              valid = Boolean(payment?.from && payment.to && payment.value && domain &&
-                /^0x[0-9a-f]{64}$/i.test(payment.nonce) &&
-                payment.to.toLowerCase() === selected.payTo.toLowerCase() &&
-                BigInt(payment.value) === expectedAmountRaw &&
-                domain.chainId === this.options.evmVerifier.expectedChainId &&
-                domain.verifyingContract.toLowerCase() === selected.asset.toLowerCase() &&
-                selected.network === `eip155:${domain.chainId}` &&
-                payment.validAfter !== undefined && payment.validBefore !== undefined &&
-                payment.validAfter < now / 1000 && payment.validBefore > now / 1000 &&
-                this.options.policy.signature_mode === 'eip3009' && this.options.policy.require_signature_binding);
-            } catch { valid = false; }
-            if (!valid) return { allowed: false, reason: 'Payment does not match required authorization', reason_code: 'POLICY_REJECTED' };
+          if (this.options.evmVerifier && !(params.payment?.validAfter !== undefined &&
+              params.payment.validBefore !== undefined && params.payment.validAfter < now / 1000 &&
+              params.payment.validBefore > now / 1000)) {
+            return { allowed: false, reason: 'Payment authorization is outside its validity window', reason_code: 'POLICY_REJECTED' };
           }
 
-          if (this.options.policy.require_signature_binding) {
+          if (this.options.policy.require_signature_binding && !authenticateEip3009) {
             if (!params.payment) {
               return {
                 allowed: false,
@@ -447,13 +490,6 @@ export class X402ProxyAdapter {
                 reason_code: 'POLICY_REJECTED',
               };
             }
-            const bindingDigest = computePayloadHash({
-              opId,
-              method: params.method.toUpperCase(),
-              url: params.url,
-              body: params.body ?? null,
-              amountUsd: selected.maxAmountUsd,
-            });
             const sigCheck = await verifyX402Signature({
               mode: this.options.policy.signature_mode,
               accept: selected,
