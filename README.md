@@ -67,6 +67,8 @@ SettleGate sits as a lightweight HTTP proxy between your AI agent and any extern
 2. **Verification & Recovery (02)**: If the connection drops or if the upstream response cannot be trusted on its own, SettleGate queries an independent evidence source (such as on-chain settlement state) to verify what actually happened and whether a usable result can be recovered.
 3. **Resolution (03)**: SettleGate returns a verified outcome to your agent, or halts safely with a clear status so your agent never blindly retries a completed payment.
 
+See [Architecture](docs/ARCHITECTURE.md) for additional details.
+
 
 ## Core Concepts
 
@@ -84,7 +86,7 @@ When evidence is insufficient, SettleGate **preserves uncertainy.**
 
 Each check can be `PASS`, `FAIL`, `INDETERMINATE`, or `NOT_APPLICABLE`. Mutation occurrence and observed evidence are recorded separately. 
 
-See [Architecture](docs/ARCHITECTURE.md) for a more detailed dive into the engine, adapters, verification states, guarantees and limitations.
+For a more detailed dive into the engine, adapters, verification states, guarantees and limitations, see [Architecture](docs/ARCHITECTURE.md).
 
 ## Roadmap
 
