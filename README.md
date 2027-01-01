@@ -84,8 +84,7 @@ When evidence is insufficient, SettleGate **preserves uncertainy.**
 
 Each check can be `PASS`, `FAIL`, `INDETERMINATE`, or `NOT_APPLICABLE`. Mutation occurrence and observed evidence are recorded separately. 
 
-For a more detailed dive into the engine, adapters, verification states, guarantees and limitations, see [ARCHITECTURE.md](docs/ARCHITECTURE.md). 
-
+See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for a more detailed dive into the engine, adapters, verification states, guarantees and limitations.
 
 ## Roadmap
 
