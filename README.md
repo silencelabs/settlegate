@@ -7,7 +7,7 @@
       <img src="https://img.shields.io/badge/License-Apache2.0-brightgreen.svg?style=flat" alt="License: Apache 2.0">
     </a>
     <a href="https://github.com/silencelabs/settlegate/releases">
-      <img src="https://img.shields.io/github/v/release/silencelabs/settlegate?style=flat&label=Latest%20Release&color=6D28D9" alt="Latest Release">
+      <img src="https://img.shields.io/github/v/release/silencelabs/settlegate?include_prereleases&logoColor=orange" alt="Latest Release">
     </a>
   </div>
   <div>
@@ -84,7 +84,7 @@ When evidence is insufficient, SettleGate **preserves uncertainy.**
 
 Each check can be `PASS`, `FAIL`, `INDETERMINATE`, or `NOT_APPLICABLE`. Mutation occurrence and observed evidence are recorded separately. 
 
-See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for a more detailed dive into the engine, adapters, verification states, guarantees and limitations.
+See [Architecture](docs/ARCHITECTURE.md) for a more detailed dive into the engine, adapters, verification states, guarantees and limitations.
 
 ## Roadmap
 

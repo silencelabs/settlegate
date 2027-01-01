@@ -22,7 +22,6 @@
   },
   "dependencies": {
     "@coinbase/cdp-sdk": "^1.65.0",
-    "badge-maker": "^6.0.0",
     "dotenv": "^18.0.10",
     "viem": "2.58.16",
     "yaml": "^2.6.0"
