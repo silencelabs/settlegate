@@ -19,7 +19,7 @@ SettleGate is an open-source execution-assurance proxy that provides bounded rec
 
 SettleGate records what was requested, checks independent evidence of what actually happened, and determines whether a result can be used or recovered **without repeating the action**.
 
-> **Project status:** v0.1.0 End-to-end x402 payment reconciliation, live facilitator integration, and lost-response recovery are verified on Base Sepolia (USDC). By default, `settlegate start` runs against a local simulated upstream; general MCP tool-call verification is actively in progress.
+> **Project status:** v0.1.0 General MCP tool-call verification is actively in progress. End-to-end x402 payment reconciliation, live facilitator integration, and lost-response recovery are verified on Base Sepolia (USDC). See [validation results](docs/VALIDATION.md).
 
 
 ## Why SettleGate?
