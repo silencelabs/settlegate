@@ -7,14 +7,13 @@
       <img src="https://img.shields.io/badge/License-Apache2.0-brightgreen.svg?style=flat" alt="License: Apache 2.0">
     </a>
     <a href="https://github.com/silencelabs/settlegate/releases">
-      <img src="https://img.shields.io/github/v/release/silencelabs/settlegate?include_prereleases&logoColor=orange" alt="Latest Release">
+      <img src="https://img.shields.io/github/v/release/silencelabs/settlegate?include_prereleases" alt="Latest Release">
     </a>
   </div>
   <div>
     <p><b>Execution assurance for consequential AI agent actions.</b></p>
   </div>
 </div> 
-</br>
 
 SettleGate is an open-source execution-assurance proxy that provides bounded reconciliation, independent settlement and state verification, and read-only recovery for payments, tool calls, and other consequential AI agent actions.
 
@@ -49,9 +48,11 @@ SETTLEGATE_LIVE_E2E=1 node --env-file=.env dist/examples/base-sepolia/live.js
 SETTLEGATE_LIVE_E2E=1 node --env-file=.env dist/examples/base-sepolia/standard-live.js
 ```
 
-The demos exercise durable execution handling and recovery. For real Base Sepolia testnet payments, follow the [live example guide](examples/base-sepolia/README.md) **before** running its opt-in, fund-spending script. The remaining examples use simulated upstream services; **no wallet, funds, or RPC credentials are required**.
+The demos exercise durable execution handling and recovery.
 
-For development and testing commands, see [DEVELOPMENT.md](DEVELOPMENT.md). 
+For real Base Sepolia testnet payments, follow the [live example guide](examples/base-sepolia/README.md) **before** running its opt-in, fund-spending script. The remaining examples use simulated upstream services; **no wallet, funds, or RPC credentials are required**.
+
+For development and testing commands, see [Development](DEVELOPMENT.md).
 
 
 ## How It Works
@@ -87,6 +88,12 @@ When evidence is insufficient, SettleGate **preserves uncertainy.**
 Each check can be `PASS`, `FAIL`, `INDETERMINATE`, or `NOT_APPLICABLE`. Mutation occurrence and observed evidence are recorded separately. 
 
 For a more detailed dive into the engine, adapters, verification states, guarantees and limitations, see [Architecture](docs/ARCHITECTURE.md).
+
+## Validation
+
+SettleGate has demonstrated independent payment verification, lost-response recovery, and safe replay without duplicate payment in controlled Base Sepolia runs using synthetic result delivery.
+
+See [Validation](docs/VALIDATION.md) for on-chain evidence, recovery experiments, performance measurements, and current limitations.
 
 ## Roadmap
 
